@@ -57,7 +57,22 @@
             android:layout_weight="1"
             android:layout_marginHorizontal="4dp"
             android:minHeight="@dimen/button_height"
-            android:text="复制到剪切板"
+            android:text="复制"
+            android:maxLines="1"
+            android:paddingHorizontal="8dp"
+            android:textSize="@dimen/text_body_xl"
+            app:cornerRadius="@dimen/corner_medium" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnShare"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginHorizontal="4dp"
+            android:minHeight="@dimen/button_height"
+            android:text="分享"
+            android:maxLines="1"
+            android:paddingHorizontal="8dp"
             android:textSize="@dimen/text_body_xl"
             app:cornerRadius="@dimen/corner_medium" />
 
@@ -68,7 +83,9 @@
             android:layout_weight="1"
             android:layout_marginHorizontal="4dp"
             android:minHeight="@dimen/button_height"
-            android:text="删除照片"
+            android:text="删除"
+            android:maxLines="1"
+            android:paddingHorizontal="8dp"
             android:textSize="@dimen/text_body_xl"
             app:cornerRadius="@dimen/corner_medium" />
     </LinearLayout>

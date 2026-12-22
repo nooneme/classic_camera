@@ -3,6 +3,7 @@ package com.classic.camera
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.ColorDrawable
@@ -99,6 +100,10 @@ class PhotoPopupDialog : DialogFragment() {
             resetDeleteConfirm()
             copyCurrentPhoto()
         }
+        view.findViewById<MaterialButton>(R.id.btnShare).setOnClickListener {
+            resetDeleteConfirm()
+            shareCurrentPhoto()
+        }
 
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
@@ -131,7 +136,7 @@ class PhotoPopupDialog : DialogFragment() {
         if (!confirmDeleteArmed) return
         confirmDeleteArmed = false
         val btn = btnDelete ?: return
-        btn.text = "删除照片"
+        btn.text = "删除"
         if (deleteDefaultTextColor != 0) btn.setTextColor(deleteDefaultTextColor)
         btn.backgroundTintList = deleteDefaultBackgroundTint
     }
@@ -265,6 +270,24 @@ class PhotoPopupDialog : DialogFragment() {
             Toast.makeText(context, "已复制到剪切板", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(context, "复制失败: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareCurrentPhoto() {
+        val uri = photoUris.getOrNull(currentIndex) ?: return
+        try {
+            val ctx = requireContext()
+            val mime = ctx.contentResolver.getType(uri) ?: "image/*"
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                // 兼容部分接收 App 只从 ClipData 读取 uri 的情况
+                clipData = ClipData.newRawUri("photo", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(sendIntent, "分享照片"))
+        } catch (e: Exception) {
+            Toast.makeText(context, "分享失败: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 

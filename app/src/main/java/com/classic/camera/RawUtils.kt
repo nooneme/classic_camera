@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,80 +123,133 @@ fun saveBitmapAsJpeg(
 ): Pair<String, Uri?> {
     val tStart = System.nanoTime()
     val resolver = context.contentResolver
-    val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Camera")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-    }
-    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        ?: return Pair(displayName, null)
+    // 先压缩到缓存临时文件并写好 EXIF，再整体拷入 MediaStore：
+    // 1) 避免部分 OEM（如 ColorOS）对 MediaStore pending 文件二次 openFileDescriptor("rw")
+    //    改写 EXIF 失败或媒体库未重新扫描元数据；
+    // 2) 保证 insert/IS_PENDING=0 时扫描到的是带完整 EXIF 的最终文件。
+    val tempFile = File(context.cacheDir, "jpeg_save_${System.nanoTime()}.jpg")
+    var uri: Uri? = null
     try {
         val tCompressStart = System.nanoTime()
-        resolver.openOutputStream(uri)?.use { out: OutputStream ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
-        }
-        val tCompressDone = System.nanoTime()
-        // 写入 EXIF（IS_PENDING 仍为 1，相册不可见）
-        if (iso != null || exposureTimeNs != null || aperture != null || focalLength != null || focalLength35mm != null || digitalZoomRatio != null) {
-            try {
-                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                    val exif = ExifInterface(pfd.fileDescriptor)
-                    if (iso != null) exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, iso.toString())
-                    if (exposureTimeNs != null) {
-                        exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME,
-                            (exposureTimeNs.toDouble() / 1_000_000_000.0).toString())
-                    }
-                    if (aperture != null) {
-                        exif.setAttribute(ExifInterface.TAG_F_NUMBER, aperture.toString())
-                    }
-                    if (focalLength != null) {
-                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, focalLength.toString())
-                    }
-                    if (focalLength35mm != null) {
-                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, focalLength35mm.toString())
-                    }
-                    if (digitalZoomRatio != null) {
-                        // ExifInterface 的 RATIONAL 字段要求 "分子/分母" 形式
-                        exif.setAttribute(
-                            ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
-                            "${Math.round(digitalZoomRatio * 100)}/100"
-                        )
-                    }
-                    val dateStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateStr)
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateStr)
-                    exif.saveAttributes()
-                }
-            } catch (e: Exception) {
-                Log.w("ClassicCamera", "write EXIF err", e)
+        FileOutputStream(tempFile).use { out: OutputStream ->
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+                throw java.io.IOException("Bitmap.compress returned false")
             }
         }
+        val tCompressDone = System.nanoTime()
+        writeJpegExif(
+            context, tempFile, bitmap.width, bitmap.height,
+            iso, exposureTimeNs, aperture, focalLength, focalLength35mm, digitalZoomRatio
+        )
         val tExifDone = System.nanoTime()
+
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Camera")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val tInsertStart = System.nanoTime()
+        val inserted = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw java.io.IOException("MediaStore insert failed")
+        uri = inserted
+        val tInsertDone = System.nanoTime()
+        resolver.openOutputStream(inserted)?.use { out: OutputStream ->
+            tempFile.inputStream().use { input -> input.copyTo(out) }
+        } ?: throw java.io.IOException("MediaStore openOutputStream failed")
+        val tCopyDone = System.nanoTime()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            resolver.update(inserted, values, null, null)
         }
         val tDone = System.nanoTime()
-        val bmpSize = "${bitmap.width}x${bitmap.height}"
-        Log.d("ClassicCamera", String.format("saveBitmapAsJpeg %s: MediaStore.insert=%.1fms compress(95)=%.1fms EXIF=%.1fms IS_PENDING=%.1fms total=%.1fms",
+        Log.d("ClassicCamera", String.format("saveBitmapAsJpeg %s: compress(95)=%.1fms EXIF=%.1fms insert=%.1fms copy=%.1fms IS_PENDING=%.1fms total=%.1fms",
             displayName,
-            (tCompressStart - tStart) / 1_000_000.0,
             (tCompressDone - tCompressStart) / 1_000_000.0,
             (tExifDone - tCompressDone) / 1_000_000.0,
-            (tDone - tExifDone) / 1_000_000.0,
+            (tInsertDone - tInsertStart) / 1_000_000.0,
+            (tCopyDone - tInsertDone) / 1_000_000.0,
+            (tDone - tCopyDone) / 1_000_000.0,
             (tDone - tStart) / 1_000_000.0))
     } catch (e: Exception) {
         // 写入失败必须让调用方知道：以前这里静默吞掉并返回非空 uri，
         // 界面会假报"已保存"，相册里却什么都没有。
         Log.e("ClassicCamera", "saveBitmapAsJpeg failed: $displayName", e)
-        try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+        try { uri?.let { resolver.delete(it, null, null) } } catch (_: Exception) {}
         return Pair(displayName, null)
+    } finally {
+        tempFile.delete()
     }
-    return Pair(displayName, uri)
+    return Pair(displayName, uri!!)
+}
+
+/**
+ * 把拍照参数与设备信息写入 JPEG 的 EXIF。
+ * 除了快门/ISO 等拍摄参数外，必须补齐 IFD0 的 Make/Model/DateTime/Software/Orientation：
+ * 很多系统相册（OPPO/ColorOS 等）只有在 Make/Model 等标准字段存在时才会识别并展示 EXIF。
+ */
+private fun writeJpegExif(
+    context: Context,
+    file: File,
+    width: Int,
+    height: Int,
+    iso: Int?,
+    exposureTimeNs: Long?,
+    aperture: Float?,
+    focalLength: Float?,
+    focalLength35mm: Int?,
+    digitalZoomRatio: Double?
+) {
+    try {
+        val exif = ExifInterface(file.absolutePath)
+        val dateStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+
+        val make = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        if (make.isNotEmpty()) exif.setAttribute(ExifInterface.TAG_MAKE, make)
+        if (model.isNotEmpty()) exif.setAttribute(ExifInterface.TAG_MODEL, model)
+        val versionName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+        } catch (_: Exception) { "" }
+        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Classic Camera ${versionName.trim()}".trim())
+        // JPEG 像素已按设备朝向物理旋转，这里固定为正常方向
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, "1")
+        exif.setAttribute(ExifInterface.TAG_DATETIME, dateStr)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateStr)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateStr)
+        if (width > 0) exif.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, width.toString())
+        if (height > 0) exif.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, height.toString())
+        // ColorSpace = 1 (sRGB)，用字符串避免低版本 SDK 缺常量
+        exif.setAttribute("ColorSpace", "1")
+
+        if (iso != null) exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, iso.toString())
+        if (exposureTimeNs != null) {
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME,
+                (exposureTimeNs.toDouble() / 1_000_000_000.0).toString())
+        }
+        if (aperture != null) {
+            exif.setAttribute(ExifInterface.TAG_F_NUMBER, aperture.toString())
+        }
+        if (focalLength != null) {
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, focalLength.toString())
+        }
+        if (focalLength35mm != null) {
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, focalLength35mm.toString())
+        }
+        if (digitalZoomRatio != null) {
+            // ExifInterface 的 RATIONAL 字段要求 "分子/分母" 形式
+            exif.setAttribute(
+                ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+                "${Math.round(digitalZoomRatio * 100)}/100"
+            )
+        }
+        exif.saveAttributes()
+    } catch (e: Exception) {
+        Log.w("ClassicCamera", "write EXIF err", e)
+    }
 }
 
 /**
