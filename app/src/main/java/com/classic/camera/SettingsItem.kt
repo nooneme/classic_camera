@@ -9,7 +9,8 @@ enum class SettingsViewType {
     MULTIFRAME,  // 多帧降噪：开关 + 帧数滑块
     SLIDER,      // 数值滑块（其余全部）
     THEME,       // 主题选择（横向 RecyclerView）
-    CURVE        // 色调曲线编辑器
+    CURVE,       // 色调曲线编辑器
+    CHOICE       // 下拉单选（弹窗列表）
 }
 
 /**
@@ -37,10 +38,13 @@ data class SettingsItem(
     // ---- 开关配置 ----
     val prefsKey: String? = null,
     val switchDefault: Boolean = false,
+    // ---- 单选配置 ----
+    val options: List<Pair<String, String>> = emptyList(),
     // ---- 运行时状态 ----
     var value: Float = 0f,
     var boolValue: Boolean = false,
-    var curve: ToneCurve? = null
+    var curve: ToneCurve? = null,
+    var selectedOption: String = ""
 ) {
     val valueAsBoolean: Boolean get() = boolValue
 
@@ -53,7 +57,7 @@ data class SettingsItem(
 
 /** 设置项的稳定默认顺序。 */
 val DEFAULT_SETTINGS_ORDER = listOf(
-    "theme", "save_dng", "multi_frame",
+    "theme", "slider_left_param", "slider_right_param", "save_dng", "multi_frame",
     "white_level_offset", "tone_map_d", "exposure_comp",
     "shadow_lift", "saturation",
     "auto_underexpose", "auto_underexpose_strength",

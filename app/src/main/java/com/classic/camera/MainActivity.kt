@@ -69,6 +69,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sbIso: Slider
     private lateinit var tvShutterSpeed: TextView
     private lateinit var tvIso: TextView
+    private lateinit var tvSliderLeftName: TextView
+    private lateinit var tvSliderRightName: TextView
+    /** 主界面左 / 右滑块当前绑定的参数。 */
+    private var leftSliderParam = MainSliderParam.SHUTTER
+    private var rightSliderParam = MainSliderParam.ISO
+    /** 快门 / ISO 的滑块进度（即使当前未显示在主滑块栏也保留，用于切换镜头与持久化）。 */
+    private var shutterProgress = 0
+    private var isoProgress = 0
+    private var wasShutterManual = false
+    private var wasIsoManual = false
     // 状态栏
     private lateinit var tvStatusShutter: TextView
     private lateinit var tvStatusIso: TextView
@@ -217,6 +227,8 @@ class MainActivity : AppCompatActivity() {
         sbIso = findViewById(R.id.sbIso)
         tvShutterSpeed = findViewById(R.id.tvShutterSpeed)
         tvIso = findViewById(R.id.tvIso)
+        tvSliderLeftName = findViewById(R.id.tvSliderLeftName)
+        tvSliderRightName = findViewById(R.id.tvSliderRightName)
         // 状态栏
         tvStatusShutter = findViewById(R.id.tvStatusShutter)
         tvStatusIso = findViewById(R.id.tvStatusIso)
@@ -254,6 +266,13 @@ class MainActivity : AppCompatActivity() {
             pipeline?.autoUnderexposeStrength = it.getFloat("auto_underexpose_strength", 55f) / 100f
             colorTempKelvin = it.getInt("color_temp_kelvin", 6500)
             colorTint = it.getInt("color_tint", 0)
+            leftSliderParam = MainSliderParam.fromId(
+                it.getString("slider_left_param", null), MainSliderParam.SHUTTER)
+            rightSliderParam = MainSliderParam.fromId(
+                it.getString("slider_right_param", null), MainSliderParam.ISO)
+            if (leftSliderParam == rightSliderParam) {
+                rightSliderParam = MainSliderParam.values().first { it != leftSliderParam }
+            }
         }
         updateColorTempGains()
         // 加载色调曲线
@@ -489,93 +508,231 @@ class MainActivity : AppCompatActivity() {
 
     // ================= 手动曝光控制 =================
 
-    /** 初始化快门速度 / ISO 滑块，设置段落感交互。 */
+    /** 初始化主界面两个参数滑块（监听器只绑定一次，具体参数可随时切换）。 */
     private fun setupManualControls() {
-        var wasShutterManual = false
-        var wasIsoManual = false
+        setupMainSlider(sbShutterSpeed, isLeft = true)
+        setupMainSlider(sbIso, isLeft = false)
+        refreshBoundSliders()
+    }
 
-        sbShutterSpeed.valueFrom = 0f
-        sbShutterSpeed.stepSize = 1f
-        sbShutterSpeed.setTickVisible(false)
-        sbShutterSpeed.setLabelBehavior(2)
-        sbIso.valueFrom = 0f
-        sbIso.stepSize = 1f
-        sbIso.setTickVisible(false)
-        sbIso.setLabelBehavior(2)
-
-        sbShutterSpeed.addOnChangeListener { _, value, fromUser ->
+    private fun setupMainSlider(slider: Slider, isLeft: Boolean) {
+        slider.valueFrom = 0f
+        slider.stepSize = 1f
+        slider.setTickVisible(false)
+        slider.setLabelBehavior(2)
+        slider.addOnChangeListener { _, value, fromUser ->
             if (!fromUser) return@addOnChangeListener
-            val progress = value.toInt()
-            val isManual = progress > 0
-            if (isManual != wasShutterManual) {
-                triggerHaptic(HEAVY)
-            }
-            wasShutterManual = isManual
-            if (isManual && kotlin.math.abs(progress - lastShutterTick) >= TICK_THROTTLE) {
-                triggerHaptic(TICK)
-                lastShutterTick = progress
-            }
-            updateLabelForShutter(progress)
-            pushExposureParams()
+            onMainSliderLive(isLeft, value)
         }
-        sbShutterSpeed.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
-            override fun onStartTrackingTouch(slider: Slider) {
-                lastShutterTick = slider.value.toInt()
+        slider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(s: Slider) {
+                val param = if (isLeft) leftSliderParam else rightSliderParam
+                if (param == MainSliderParam.SHUTTER) lastShutterTick = s.value.toInt()
+                else if (param == MainSliderParam.ISO) lastIsoTick = s.value.toInt()
             }
-            override fun onStopTrackingTouch(slider: Slider) {
-                LensStore.saveSliderProgress(this@MainActivity,
-                    slider.value.toInt(), sbIso.value.toInt(),
-                    manualController?.iso ?: 100,
-                    manualController?.exposureTimeNs ?: ManualController.DEFAULT_EXPOSURE_NS)
-            }
-        })
 
-        sbIso.addOnChangeListener { _, value, fromUser ->
-            if (!fromUser) return@addOnChangeListener
-            val progress = value.toInt()
-            val isManual = progress > 0
-            if (isManual != wasIsoManual) {
-                triggerHaptic(HEAVY)
-            }
-            wasIsoManual = isManual
-            if (isManual && kotlin.math.abs(progress - lastIsoTick) >= TICK_THROTTLE) {
-                triggerHaptic(TICK)
-                lastIsoTick = progress
-            }
-            updateLabelForIso(progress)
-            pushExposureParams()
-        }
-        sbIso.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
-            override fun onStartTrackingTouch(slider: Slider) {
-                lastIsoTick = slider.value.toInt()
-            }
-            override fun onStopTrackingTouch(slider: Slider) {
-                LensStore.saveSliderProgress(this@MainActivity,
-                    sbShutterSpeed.value.toInt(), slider.value.toInt(),
-                    manualController?.iso ?: 100,
-                    manualController?.exposureTimeNs ?: ManualController.DEFAULT_EXPOSURE_NS)
+            override fun onStopTrackingTouch(s: Slider) {
+                onMainSliderCommit(isLeft, s.value)
             }
         })
     }
 
+    private fun prefs(): SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun mainSliderMax(param: MainSliderParam): Int = when (param) {
+        MainSliderParam.SHUTTER -> ManualController.SHUTTER_RESOLUTION
+        MainSliderParam.ISO -> ManualController.ISO_RESOLUTION
+        MainSliderParam.EXPOSURE -> 80
+        MainSliderParam.SHADOW_LIFT -> 200
+        MainSliderParam.SATURATION -> 300
+        MainSliderParam.LUT_INTENSITY -> 100
+        MainSliderParam.COLOR_TEMP -> 130
+        MainSliderParam.COLOR_TINT -> 200
+        MainSliderParam.AUTO_UNDEREXPOSE -> 100
+    }
+
+    private fun mainSliderPosition(param: MainSliderParam): Int {
+        val p = prefs()
+        val pos = when (param) {
+            MainSliderParam.SHUTTER -> shutterProgress
+            MainSliderParam.ISO -> isoProgress
+            MainSliderParam.EXPOSURE -> ((p.getFloat("exposure_comp", 0f) + 2f) * 20f).roundToInt()
+            MainSliderParam.SHADOW_LIFT -> loadShadowLift(p).roundToInt()
+            MainSliderParam.SATURATION -> (p.getFloat("saturation", 50f) + 100f).roundToInt()
+            MainSliderParam.LUT_INTENSITY -> (p.getFloat("lut_intensity", 1f) * 100f).roundToInt()
+            MainSliderParam.COLOR_TEMP -> ((colorTempKelvin - 2000) / 100)
+            MainSliderParam.COLOR_TINT -> colorTint + 100
+            MainSliderParam.AUTO_UNDEREXPOSE ->
+                p.getFloat("auto_underexpose_strength", 55f).roundToInt()
+        }
+        return pos.coerceIn(0, mainSliderMax(param))
+    }
+
+    private fun mainSliderLabel(param: MainSliderParam, pos: Int): String = when (param) {
+        MainSliderParam.SHUTTER -> manualController?.shutterProgressToLabel(pos) ?: "?"
+        MainSliderParam.ISO -> manualController?.isoProgressToLabel(pos) ?: "?"
+        MainSliderParam.EXPOSURE -> "%+.2f EV".format(pos / 20f - 2f)
+        MainSliderParam.SHADOW_LIFT -> pos.toString()
+        MainSliderParam.SATURATION -> {
+            val o = pos - 100
+            if (o >= 0) "+$o" else "$o"
+        }
+        MainSliderParam.LUT_INTENSITY -> "$pos%"
+        MainSliderParam.COLOR_TEMP -> "${pos * 100 + 2000}K"
+        MainSliderParam.COLOR_TINT -> {
+            val o = pos - 100
+            if (o >= 0) "+$o" else "$o"
+        }
+        MainSliderParam.AUTO_UNDEREXPOSE -> "$pos%"
+    }
+
+    /** 把一个主滑块绑定到指定参数：刷新标题、量程与当前位置。 */
+    private fun bindMainSlider(slider: Slider, param: MainSliderParam, isLeft: Boolean) {
+        val maxPos = mainSliderMax(param).toFloat()
+        val pos = mainSliderPosition(param)
+        // 所有参数量程都从 0 开始：先归零避免切换量程时旧值越界
+        slider.value = 0f
+        slider.valueFrom = 0f
+        slider.valueTo = maxPos
+        slider.stepSize = 1f
+        slider.value = pos.toFloat()
+        (if (isLeft) tvSliderLeftName else tvSliderRightName).text = "${param.shortTitle} "
+        (if (isLeft) tvShutterSpeed else tvIso).text = mainSliderLabel(param, pos)
+    }
+
+    private fun refreshBoundSliders() {
+        bindMainSlider(sbShutterSpeed, leftSliderParam, isLeft = true)
+        bindMainSlider(sbIso, rightSliderParam, isLeft = false)
+    }
+
+    private fun onMainSliderLive(isLeft: Boolean, value: Float) {
+        val param = if (isLeft) leftSliderParam else rightSliderParam
+        val pos = value.roundToInt()
+        when (param) {
+            MainSliderParam.SHUTTER -> {
+                shutterProgress = pos
+                val isManual = pos > 0
+                if (isManual != wasShutterManual) triggerHaptic(HEAVY)
+                wasShutterManual = isManual
+                if (isManual && kotlin.math.abs(pos - lastShutterTick) >= TICK_THROTTLE) {
+                    triggerHaptic(TICK)
+                    lastShutterTick = pos
+                }
+                updateLabelForShutter(pos)
+                pushExposureParams()
+            }
+            MainSliderParam.ISO -> {
+                isoProgress = pos
+                val isManual = pos > 0
+                if (isManual != wasIsoManual) triggerHaptic(HEAVY)
+                wasIsoManual = isManual
+                if (isManual && kotlin.math.abs(pos - lastIsoTick) >= TICK_THROTTLE) {
+                    triggerHaptic(TICK)
+                    lastIsoTick = pos
+                }
+                updateLabelForIso(pos)
+                pushExposureParams()
+            }
+            else -> {
+                (if (isLeft) tvShutterSpeed else tvIso).text = mainSliderLabel(param, pos)
+                applyMainSliderLive(param, pos)
+            }
+        }
+    }
+
+    private fun applyMainSliderLive(param: MainSliderParam, pos: Int) {
+        when (param) {
+            MainSliderParam.EXPOSURE -> {
+                val ev = pos / 20f - 2f
+                glSurfaceView.queueEvent { pipeline?.exposureComp = ev }
+            }
+            MainSliderParam.SHADOW_LIFT -> {
+                val (bp, sc) = shadowLiftToParams(pos.toFloat())
+                glSurfaceView.queueEvent {
+                    pipeline?.blackPoint = bp
+                    pipeline?.shadowComp = sc
+                }
+            }
+            MainSliderParam.SATURATION ->
+                glSurfaceView.queueEvent { pipeline?.saturation = pos / 100f }
+            MainSliderParam.LUT_INTENSITY ->
+                glSurfaceView.queueEvent { pipeline?.lutIntensity = pos / 100f }
+            MainSliderParam.COLOR_TEMP -> {
+                colorTempKelvin = pos * 100 + 2000
+                updateColorTempGains()
+            }
+            MainSliderParam.COLOR_TINT -> {
+                colorTint = pos - 100
+                updateColorTempGains()
+            }
+            MainSliderParam.AUTO_UNDEREXPOSE ->
+                glSurfaceView.queueEvent { pipeline?.autoUnderexposeStrength = pos / 100f }
+            else -> Unit
+        }
+    }
+
+    private fun onMainSliderCommit(isLeft: Boolean, value: Float) {
+        val param = if (isLeft) leftSliderParam else rightSliderParam
+        val pos = value.roundToInt()
+        val p = prefs()
+        when (param) {
+            MainSliderParam.SHUTTER, MainSliderParam.ISO ->
+                LensStore.saveSliderProgress(this, shutterProgress, isoProgress,
+                    manualController?.iso ?: 100,
+                    manualController?.exposureTimeNs ?: ManualController.DEFAULT_EXPOSURE_NS)
+            MainSliderParam.EXPOSURE ->
+                p.edit().putFloat("exposure_comp", pos / 20f - 2f).apply()
+            MainSliderParam.SHADOW_LIFT -> {
+                val lift = pos.toFloat()
+                val (bp, sc) = shadowLiftToParams(lift)
+                p.edit().putFloat("shadow_lift", lift)
+                    .putFloat("black_point", bp).putFloat("shadow_comp", sc).apply()
+            }
+            MainSliderParam.SATURATION ->
+                p.edit().putFloat("saturation", (pos - 100).toFloat()).apply()
+            MainSliderParam.LUT_INTENSITY ->
+                p.edit().putFloat("lut_intensity", pos / 100f).apply()
+            MainSliderParam.COLOR_TEMP ->
+                p.edit().putInt("color_temp_kelvin", pos * 100 + 2000).apply()
+            MainSliderParam.COLOR_TINT ->
+                p.edit().putInt("color_tint", pos - 100).apply()
+            MainSliderParam.AUTO_UNDEREXPOSE ->
+                p.edit().putFloat("auto_underexpose_strength", pos.toFloat()).apply()
+        }
+    }
+
     /** 把当前滑块值应用到 ManualController → 通知 CameraController 更新预览。 */
     private fun pushExposureParams() {
-        manualController?.updateFromSliders(sbShutterSpeed.value.toInt(), sbIso.value.toInt())
+        manualController?.updateFromSliders(shutterProgress, isoProgress)
         cameraController?.updateCaptureParams()
     }
 
     /** 更新快门速度显示标签。 */
     private fun updateLabelForShutter(progress: Int) {
         val label = manualController?.shutterProgressToLabel(progress) ?: "?"
-        tvShutterSpeed.text = label
         tvStatusShutter.text = "快门 $label"
+        if (leftSliderParam == MainSliderParam.SHUTTER) {
+            tvSliderLeftName.text = "${MainSliderParam.SHUTTER.shortTitle} "
+            tvShutterSpeed.text = label
+        }
+        if (rightSliderParam == MainSliderParam.SHUTTER) {
+            tvSliderRightName.text = "${MainSliderParam.SHUTTER.shortTitle} "
+            tvIso.text = label
+        }
     }
 
     /** 更新 ISO 显示标签。 */
     private fun updateLabelForIso(progress: Int) {
         val label = manualController?.isoProgressToLabel(progress) ?: "?"
-        tvIso.text = label
         tvStatusIso.text = "ISO $label"
+        if (leftSliderParam == MainSliderParam.ISO) {
+            tvSliderLeftName.text = "${MainSliderParam.ISO.shortTitle} "
+            tvShutterSpeed.text = label
+        }
+        if (rightSliderParam == MainSliderParam.ISO) {
+            tvSliderRightName.text = "${MainSliderParam.ISO.shortTitle} "
+            tvIso.text = label
+        }
     }
 
     /** 跨越段落线时震动反馈。 */
@@ -787,6 +944,35 @@ class MainActivity : AppCompatActivity() {
                     glSurfaceView.requestRender()
                 }
             }
+
+            override fun onChoiceSelected(item: SettingsItem, optionId: String) {
+                val chosen = MainSliderParam.fromId(optionId, MainSliderParam.SHUTTER)
+                when (item.id) {
+                    "slider_left_param" -> {
+                        // 两个滑块不能放同一参数：重复时与另一侧交换
+                        if (rightSliderParam == chosen) {
+                            rightSliderParam = leftSliderParam
+                            prefs.edit().putString("slider_right_param", rightSliderParam.id).apply()
+                            items.firstOrNull { it.id == "slider_right_param" }
+                                ?.selectedOption = rightSliderParam.id
+                        }
+                        leftSliderParam = chosen
+                        prefs.edit().putString("slider_left_param", chosen.id).apply()
+                    }
+                    "slider_right_param" -> {
+                        if (leftSliderParam == chosen) {
+                            leftSliderParam = rightSliderParam
+                            prefs.edit().putString("slider_left_param", leftSliderParam.id).apply()
+                            items.firstOrNull { it.id == "slider_left_param" }
+                                ?.selectedOption = leftSliderParam.id
+                        }
+                        rightSliderParam = chosen
+                        prefs.edit().putString("slider_right_param", chosen.id).apply()
+                    }
+                }
+                item.selectedOption = chosen.id
+                refreshBoundSliders()
+            }
         })
 
         val binding = DialogSettingsBinding.inflate(layoutInflater)
@@ -799,6 +985,7 @@ class MainActivity : AppCompatActivity() {
             .show()
 
         adapter.dialog = settingsDialog
+        settingsDialog?.setOnDismissListener { refreshBoundSliders() }
         settingsDialog?.window?.setBackgroundDrawableResource(R.drawable.dialog_settings_bg)
         adapter.dialogBg = settingsDialog?.window?.decorView?.background
         settingsDialog?.window?.setLayout(
@@ -823,6 +1010,15 @@ class MainActivity : AppCompatActivity() {
         val all = mutableListOf<SettingsItem>().apply {
             // 主题
             add(SettingsItem("theme", SettingsViewType.THEME, "主题"))
+            // 主界面滑块栏参数
+            add(SettingsItem("slider_left_param", SettingsViewType.CHOICE, "左滑块参数",
+                options = MainSliderParam.OPTIONS,
+                selectedOption = prefs.getString("slider_left_param", MainSliderParam.SHUTTER.id)
+                    ?: MainSliderParam.SHUTTER.id))
+            add(SettingsItem("slider_right_param", SettingsViewType.CHOICE, "右滑块参数",
+                options = MainSliderParam.OPTIONS,
+                selectedOption = prefs.getString("slider_right_param", MainSliderParam.ISO.id)
+                    ?: MainSliderParam.ISO.id))
             // 开关
             add(SettingsItem("save_dng", SettingsViewType.SWITCH, "保存 DNG",
                 prefsKey = "save_dng", switchDefault = false,
@@ -916,11 +1112,12 @@ class MainActivity : AppCompatActivity() {
             defaults[item.id]?.let { d ->
                 item.boolValue = d.boolValue
                 item.value = d.value
+                if (item.type == SettingsViewType.CHOICE) item.selectedOption = d.selectedOption
             }
             if (item.type == SettingsViewType.CURVE) item.curve = ToneCurve()
         }
 
-        // 写回 prefs
+        // 写回 prefs（主界面滑块栏的两项参数选择保持不变）
         prefs.edit().putBoolean("save_dng", false)
             .putBoolean("multi_frame", false)
             .putInt("multi_frame_count", 4)
@@ -944,6 +1141,7 @@ class MainActivity : AppCompatActivity() {
         colorTempKelvin = 6500
         colorTint = 0
         updateColorTempGains()
+        refreshBoundSliders()
 
         glSurfaceView.queueEvent {
             pipeline?.whiteLevelOffset = 0f
@@ -1154,7 +1352,7 @@ class MainActivity : AppCompatActivity() {
         ensurePermission {
             // 切换镜头时先保存上一支镜头的位置及半自动 AE 收敛值；首次加载（selectedLens==null）不覆盖已存值
             if (selectedLens != null) {
-                LensStore.saveSliderProgress(this, sbShutterSpeed.value.toInt(), sbIso.value.toInt(),
+                LensStore.saveSliderProgress(this, shutterProgress, isoProgress,
                     manualController?.iso ?: 100,
                     manualController?.exposureTimeNs ?: ManualController.DEFAULT_EXPOSURE_NS)
             }
@@ -1167,18 +1365,15 @@ class MainActivity : AppCompatActivity() {
             manualController?.initFromLens(lens)
             // 恢复全局滑块位置（所有镜头共用）
             val saved = LensStore.loadSliderProgress(this)
-            val shutterPos = (saved?.shutterProgress ?: 0).coerceIn(0, ManualController.SHUTTER_RESOLUTION)
-            val isoPos = (saved?.isoProgress ?: 0).coerceIn(0, ManualController.ISO_RESOLUTION)
-            sbShutterSpeed.valueTo = ManualController.SHUTTER_RESOLUTION.toFloat()
-            sbIso.valueTo = ManualController.ISO_RESOLUTION.toFloat()
-            sbShutterSpeed.value = shutterPos.toFloat()
-            sbIso.value = isoPos.toFloat()
-            // 代码调用 set value（fromUser=false），监听器跳过标签更新，需手动设
-            updateLabelForShutter(shutterPos)
-            updateLabelForIso(isoPos)
+            shutterProgress = (saved?.shutterProgress ?: 0).coerceIn(0, ManualController.SHUTTER_RESOLUTION)
+            isoProgress = (saved?.isoProgress ?: 0).coerceIn(0, ManualController.ISO_RESOLUTION)
+            // 代码设置滑块值（fromUser=false）不会触发监听器，需手动刷新绑定与标签
+            refreshBoundSliders()
+            updateLabelForShutter(shutterProgress)
+            updateLabelForIso(isoProgress)
             // ★ 同步 ManualController 状态（isManualExposure / 实际值），
             // 否则相机打开后 startRawRepeating 的 applyTo 不会切 AE_MODE_OFF
-            manualController?.updateFromSliders(shutterPos, isoPos)
+            manualController?.updateFromSliders(shutterProgress, isoProgress)
 
             // 恢复半自动 AE 的自动轴收敛值，防止 app 重启后从过低的默认值起步导致画面偏暗
             if (saved != null) {

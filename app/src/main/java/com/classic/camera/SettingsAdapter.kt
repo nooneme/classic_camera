@@ -12,6 +12,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.classic.camera.databinding.ItemSettingChoiceBinding
 import com.classic.camera.databinding.ItemSettingCurveBinding
 import com.classic.camera.databinding.ItemSettingMultiframeBinding
 import com.classic.camera.databinding.ItemSettingSliderBinding
@@ -37,6 +38,7 @@ class SettingsAdapter(
         fun onSliderCommit(item: SettingsItem, value: Float)
         fun onThemeSelected(themeId: String)
         fun onCurveChanged(curve: ToneCurve)
+        fun onChoiceSelected(item: SettingsItem, optionId: String)
     }
 
     var sortMode = false
@@ -119,6 +121,8 @@ class SettingsAdapter(
                 ThemeHolder(ItemSettingThemeBinding.inflate(inflater, parent, false))
             SettingsViewType.CURVE ->
                 CurveHolder(ItemSettingCurveBinding.inflate(inflater, parent, false))
+            SettingsViewType.CHOICE ->
+                ChoiceHolder(ItemSettingChoiceBinding.inflate(inflater, parent, false))
         }
     }
 
@@ -132,6 +136,7 @@ class SettingsAdapter(
             is SliderHolder -> holder.bind(item)
             is ThemeHolder -> holder.bind(item)
             is CurveHolder -> holder.bind(item)
+            is ChoiceHolder -> holder.bind(item)
         }
     }
 
@@ -336,6 +341,35 @@ class SettingsAdapter(
             if (themeAdapter == null) {
                 themeAdapter = ThemeSelectorAdapter(themes, selectedTheme, onThemeClick)
                 b.themeRecyclerView.adapter = themeAdapter
+            }
+        }
+    }
+
+    inner class ChoiceHolder(private val b: ItemSettingChoiceBinding) : RecyclerView.ViewHolder(b.root) {
+        fun bind(item: SettingsItem) {
+            b.tvLabel.text = item.label
+            val currentLabel = item.options.firstOrNull { it.first == item.selectedOption }?.second
+                ?: item.selectedOption
+            b.tvChoiceValue.text = currentLabel
+            b.dragHandle.visibility = if (sortMode) View.VISIBLE else View.GONE
+            b.root.alpha = 1f
+            b.root.setOnClickListener {
+                val ids = item.options.map { it.first }.toTypedArray()
+                val labels = item.options.map { it.second }.toTypedArray()
+                val checked = item.options.indexOfFirst { it.first == item.selectedOption }
+                AlertDialog.Builder(b.root.context)
+                    .setTitle(item.label)
+                    .setSingleChoiceItems(labels, checked) { dialog, which ->
+                        val newId = ids[which]
+                        if (newId != item.selectedOption) {
+                            item.selectedOption = newId
+                            listener.onChoiceSelected(item, newId)
+                            notifyDataSetChanged()
+                        }
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
         }
     }
