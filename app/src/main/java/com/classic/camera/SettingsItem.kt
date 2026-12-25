@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 
 /** 设置项视图类型，决定使用哪个 item 布局。 */
 enum class SettingsViewType {
-    SWITCH,      // 开关（保存 DNG / 高光重建 / 自适应对比度）
+    SWITCH,      // 开关（保存 DNG）
     MULTIFRAME,  // 多帧降噪：开关 + 帧数滑块
     SLIDER,      // 数值滑块（其余全部）
     THEME,       // 主题选择（横向 RecyclerView）
@@ -53,9 +53,10 @@ data class SettingsItem(
 
 /** 设置项的稳定默认顺序。 */
 val DEFAULT_SETTINGS_ORDER = listOf(
-    "theme", "save_dng", "multi_frame", "highlight_reconstruction",
-    "white_level_offset", "tone_map_d", "exposure_comp", "hl_comp", "hl_threshold",
-    "shadow_lift", "contrast", "saturation", "auto_contrast",
+    "theme", "save_dng", "multi_frame",
+    "white_level_offset", "tone_map_d", "exposure_comp",
+    "shadow_lift", "saturation",
+    "auto_underexpose", "auto_underexpose_strength",
     "curve", "lut_intensity", "color_temp", "color_tint"
 )
 

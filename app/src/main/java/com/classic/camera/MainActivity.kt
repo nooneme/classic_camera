@@ -239,10 +239,7 @@ class MainActivity : AppCompatActivity() {
             pipeline?.whiteLevelOffset = it.getInt("white_level_offset", 0).toFloat()
             pipeline?.toneMapD = it.getFloat("tone_map_d", 0.59f)
             pipeline?.toneMapE = it.getFloat("tone_map_e", 0.14f)
-            pipeline?.highlightReconstructionEnabled = it.getBoolean("highlight_reconstruction", false)
             pipeline?.exposureComp = it.getFloat("exposure_comp", 0f)
-            pipeline?.hlComp = it.getFloat("hl_comp", 0f)
-            pipeline?.hlThreshold = it.getFloat("hl_threshold", 0f)
             // 新版本只存一个「暗部提亮」值；老配置仍按原值恢复，等用户拖动后再迁移
             if (it.contains("shadow_lift")) {
                 val (bp, sc) = shadowLiftToParams(it.getFloat("shadow_lift", SHADOW_LIFT_DEFAULT))
@@ -252,9 +249,9 @@ class MainActivity : AppCompatActivity() {
                 pipeline?.blackPoint = it.getFloat("black_point", 0f)
                 pipeline?.shadowComp = it.getFloat("shadow_comp", 50f)
             }
-            pipeline?.contrast = it.getFloat("contrast", 0f)
             pipeline?.saturation = 1f + it.getFloat("saturation", 50f) / 100f
-            pipeline?.autoContrast = it.getBoolean("auto_contrast", true)
+            pipeline?.autoUnderexposeEnabled = it.getBoolean("auto_underexpose", false)
+            pipeline?.autoUnderexposeStrength = it.getFloat("auto_underexpose_strength", 55f) / 100f
             colorTempKelvin = it.getInt("color_temp_kelvin", 6500)
             colorTint = it.getInt("color_tint", 0)
         }
@@ -688,13 +685,9 @@ class MainActivity : AppCompatActivity() {
                         prefs.edit().putBoolean("save_dng", checked).apply()
                         cameraController?.saveDng = checked
                     }
-                    "highlight_reconstruction" -> {
-                        prefs.edit().putBoolean("highlight_reconstruction", checked).apply()
-                        glSurfaceView.queueEvent { pipeline?.highlightReconstructionEnabled = checked }
-                    }
-                    "auto_contrast" -> {
-                        prefs.edit().putBoolean("auto_contrast", checked).apply()
-                        glSurfaceView.queueEvent { pipeline?.autoContrast = checked }
+                    "auto_underexpose" -> {
+                        prefs.edit().putBoolean("auto_underexpose", checked).apply()
+                        glSurfaceView.queueEvent { pipeline?.autoUnderexposeEnabled = checked }
                     }
                     "multi_frame" ->
                         // 开启：从 prefs 取最近一次持久化的帧数并做范围校验；
@@ -719,10 +712,6 @@ class MainActivity : AppCompatActivity() {
                         glSurfaceView.queueEvent { pipeline?.toneMapD = value }
                     "exposure_comp" ->
                         glSurfaceView.queueEvent { pipeline?.exposureComp = value }
-                    "hl_comp" ->
-                        glSurfaceView.queueEvent { pipeline?.hlComp = value }
-                    "hl_threshold" ->
-                        glSurfaceView.queueEvent { pipeline?.hlThreshold = value }
                     "shadow_lift" -> {
                         val (bp, sc) = shadowLiftToParams(value)
                         glSurfaceView.queueEvent {
@@ -730,12 +719,12 @@ class MainActivity : AppCompatActivity() {
                             pipeline?.shadowComp = sc
                         }
                     }
-                    "contrast" ->
-                        glSurfaceView.queueEvent { pipeline?.contrast = value }
                     "saturation" ->
                         glSurfaceView.queueEvent { pipeline?.saturation = 1f + value / 100f }
                     "lut_intensity" ->
                         glSurfaceView.queueEvent { pipeline?.lutIntensity = value }
+                    "auto_underexpose_strength" ->
+                        glSurfaceView.queueEvent { pipeline?.autoUnderexposeStrength = value / 100f }
                     "color_temp" -> { colorTempKelvin = value.toInt(); updateColorTempGains() }
                     "color_tint" -> { colorTint = value.toInt(); updateColorTempGains() }
                     // 拖动过程中即时同步控制器帧数，使下一次拍摄立刻生效（不落盘，松手时再持久化）
@@ -753,10 +742,6 @@ class MainActivity : AppCompatActivity() {
                         prefs.edit().putFloat("tone_map_d", value).apply()
                     "exposure_comp" ->
                         prefs.edit().putFloat("exposure_comp", value).apply()
-                    "hl_comp" ->
-                        prefs.edit().putFloat("hl_comp", value).apply()
-                    "hl_threshold" ->
-                        prefs.edit().putFloat("hl_threshold", value).apply()
                     "shadow_lift" -> {
                         val (bp, sc) = shadowLiftToParams(value)
                         // 同时保留旧键，便于其它路径/旧版本读取
@@ -766,12 +751,12 @@ class MainActivity : AppCompatActivity() {
                             .putFloat("shadow_comp", sc)
                             .apply()
                     }
-                    "contrast" ->
-                        prefs.edit().putFloat("contrast", value).apply()
                     "saturation" ->
                         prefs.edit().putFloat("saturation", value).apply()
                     "lut_intensity" ->
                         prefs.edit().putFloat("lut_intensity", value).apply()
+                    "auto_underexpose_strength" ->
+                        prefs.edit().putFloat("auto_underexpose_strength", value).apply()
                     "color_temp" -> {
                         colorTempKelvin = value.toInt(); updateColorTempGains()
                         prefs.edit().putInt("color_temp_kelvin", value.toInt()).apply()
@@ -845,9 +830,6 @@ class MainActivity : AppCompatActivity() {
             add(SettingsItem("multi_frame", SettingsViewType.MULTIFRAME, "多帧降噪",
                 boolValue = prefs.getBoolean("multi_frame", false),
                 value = loadMultiFrameCount(prefs).toFloat()))
-            add(SettingsItem("highlight_reconstruction", SettingsViewType.SWITCH, "高光重建",
-                prefsKey = "highlight_reconstruction", switchDefault = false,
-                boolValue = prefs.getBoolean("highlight_reconstruction", false)))
             // 滑块
             add(SettingsItem("white_level_offset", SettingsViewType.SLIDER, "白电平补偿",
                 sliderMin = 0f, sliderMax = 512f, sliderStep = 1f,
@@ -864,32 +846,22 @@ class MainActivity : AppCompatActivity() {
                 valueToSlider = { (it + 2f) * 20f }, sliderToValue = { it / 20f - 2f },
                 formatValue = { "%.2f".format(it) },
                 value = prefs.getFloat("exposure_comp", 0f)))
-            add(SettingsItem("hl_comp", SettingsViewType.SLIDER, "高光压缩量",
-                sliderMax = 100f, sliderStep = 1f,
-                formatValue = { it.toInt().toString() },
-                value = prefs.getFloat("hl_comp", 0f)))
-            add(SettingsItem("hl_threshold", SettingsViewType.SLIDER, "高光压缩阈值",
-                sliderMax = 100f, sliderStep = 1f,
-                formatValue = { it.toInt().toString() },
-                value = prefs.getFloat("hl_threshold", 0f)))
             add(SettingsItem("shadow_lift", SettingsViewType.SLIDER, "暗部提亮",
                 sliderMax = SHADOW_LIFT_MAX, sliderStep = 1f,
                 formatValue = { it.toInt().toString() },
                 value = loadShadowLift(prefs)))
-            add(SettingsItem("contrast", SettingsViewType.SLIDER, "对比度",
-                sliderMax = 200f, sliderStep = 1f,
-                valueToSlider = { it + 100f }, sliderToValue = { it - 100f },
-                formatValue = { it.toInt().toString() },
-                value = prefs.getFloat("contrast", 0f)))
             add(SettingsItem("saturation", SettingsViewType.SLIDER, "饱和度",
                 sliderMax = 300f, sliderStep = 1f,
                 valueToSlider = { it + 100f }, sliderToValue = { it - 100f },
                 formatValue = { v -> val o = v.toInt(); if (o >= 0) "+$o" else "$o" },
                 value = prefs.getFloat("saturation", 50f)))
-            // 自适应对比度开关
-            add(SettingsItem("auto_contrast", SettingsViewType.SWITCH, "自适应对比度",
-                prefsKey = "auto_contrast", switchDefault = true,
-                boolValue = prefs.getBoolean("auto_contrast", true)))
+            add(SettingsItem("auto_underexpose", SettingsViewType.SWITCH, "欠曝校正",
+                prefsKey = "auto_underexpose", switchDefault = false,
+                boolValue = prefs.getBoolean("auto_underexpose", false)))
+            add(SettingsItem("auto_underexpose_strength", SettingsViewType.SLIDER, "欠曝校正强度",
+                sliderMax = 100f, sliderStep = 1f,
+                formatValue = { "${it.toInt()}%" },
+                value = prefs.getFloat("auto_underexpose_strength", 55f)))
             // 色调曲线
             add(SettingsItem("curve", SettingsViewType.CURVE, "色调曲线",
                 curve = ToneCurve.load(prefs)))
@@ -929,16 +901,13 @@ class MainActivity : AppCompatActivity() {
         val defaults = mapOf(
             "save_dng" to SettingsItem("save_dng", SettingsViewType.SWITCH, "", boolValue = false),
             "multi_frame" to SettingsItem("multi_frame", SettingsViewType.MULTIFRAME, "", boolValue = false, value = 4f),
-            "highlight_reconstruction" to SettingsItem("highlight_reconstruction", SettingsViewType.SWITCH, "", boolValue = false),
             "white_level_offset" to SettingsItem("white_level_offset", SettingsViewType.SLIDER, "", value = 0f),
             "tone_map_d" to SettingsItem("tone_map_d", SettingsViewType.SLIDER, "", value = 0.59f),
             "exposure_comp" to SettingsItem("exposure_comp", SettingsViewType.SLIDER, "", value = 0f),
-            "hl_comp" to SettingsItem("hl_comp", SettingsViewType.SLIDER, "", value = 0f),
-            "hl_threshold" to SettingsItem("hl_threshold", SettingsViewType.SLIDER, "", value = 0f),
             "shadow_lift" to SettingsItem("shadow_lift", SettingsViewType.SLIDER, "", value = SHADOW_LIFT_DEFAULT),
-            "contrast" to SettingsItem("contrast", SettingsViewType.SLIDER, "", value = 0f),
             "saturation" to SettingsItem("saturation", SettingsViewType.SLIDER, "", value = 50f),
-            "auto_contrast" to SettingsItem("auto_contrast", SettingsViewType.SWITCH, "", boolValue = true),
+            "auto_underexpose" to SettingsItem("auto_underexpose", SettingsViewType.SWITCH, "", boolValue = false),
+            "auto_underexpose_strength" to SettingsItem("auto_underexpose_strength", SettingsViewType.SLIDER, "", value = 55f),
             "lut_intensity" to SettingsItem("lut_intensity", SettingsViewType.SLIDER, "", value = 1f),
             "color_temp" to SettingsItem("color_temp", SettingsViewType.SLIDER, "", value = 6500f),
             "color_tint" to SettingsItem("color_tint", SettingsViewType.SLIDER, "", value = 0f),
@@ -955,17 +924,14 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putBoolean("save_dng", false)
             .putBoolean("multi_frame", false)
             .putInt("multi_frame_count", 4)
-            .putBoolean("highlight_reconstruction", false)
-            .putBoolean("auto_contrast", true)
+            .putBoolean("auto_underexpose", false)
+            .putFloat("auto_underexpose_strength", 55f)
             .putInt("white_level_offset", 0)
             .putFloat("tone_map_d", 0.59f)
             .putFloat("exposure_comp", 0f)
-            .putFloat("hl_comp", 0f)
-            .putFloat("hl_threshold", 0f)
             .putFloat("shadow_lift", SHADOW_LIFT_DEFAULT)
             .putFloat("black_point", 0f)
             .putFloat("shadow_comp", 50f)
-            .putFloat("contrast", 0f)
             .putFloat("saturation", 50f)
             .putFloat("lut_intensity", 1f)
             .putInt("color_temp_kelvin", 6500)
@@ -983,15 +949,12 @@ class MainActivity : AppCompatActivity() {
             pipeline?.whiteLevelOffset = 0f
             pipeline?.toneMapD = 0.59f
             pipeline?.exposureComp = 0f
-            pipeline?.hlComp = 0f
-            pipeline?.hlThreshold = 0f
             pipeline?.blackPoint = 0f
             pipeline?.shadowComp = 50f
-            pipeline?.contrast = 0f
             pipeline?.saturation = 1.5f
-            pipeline?.autoContrast = true
+            pipeline?.autoUnderexposeEnabled = false
+            pipeline?.autoUnderexposeStrength = 0.55f
             pipeline?.lutIntensity = 1f
-            pipeline?.highlightReconstructionEnabled = false
             pipeline?.setToneCurve(ToneCurve().toNativeArray())
             glSurfaceView.requestRender()
         }

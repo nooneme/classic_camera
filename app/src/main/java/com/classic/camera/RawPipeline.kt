@@ -121,18 +121,11 @@ class RawPipeline : GLSurfaceView.Renderer {
 
     @Volatile var toneMapD = 0.59f
     @Volatile var toneMapE = 0.14f
-    @Volatile var highlightReconstructionEnabled = false
 
     // ---- 线性域色调映射（RawTherapee 风格 ①②③）----
     @Volatile var exposureComp = 0f        // EV，expScale = 2^EV
-    @Volatile var hlComp = 0f              // 高光压缩量 0..100（0=关）
-    @Volatile var hlThreshold = 0f         // 高光压缩阈值 0..100
     @Volatile var blackPoint = 0f          // 黑点 -100..100（映射 b = ±0.2）
     @Volatile var shadowComp = 50f         // 阴影压缩 0..100
-    @Volatile var contrast = 0f            // 对比度 -100..100
-    @Volatile var autoContrast = true      // 直方图自适应对比度（GPU/CPU 统计平均亮度）
-    @Volatile var lumaAvg = 0.18f          // 平均亮度锚点（autoContrast 时由统计更新）
-    private var lumaAvgFrame = 0           // 统计节流计数
 
     private var rawDirectBuf: java.nio.ByteBuffer? = null
     private var texAllocated = false
@@ -141,14 +134,6 @@ class RawPipeline : GLSurfaceView.Renderer {
 
     // ---- 着色器程序 ----
     private var progBlit = 0
-
-    // ---- 高光重建引擎 ----
-    private val hrEngine = FilmicHrEngine()
-    // 降采样/上采样缓冲（预览用，高光重建前降采样到 1/2 尺寸）
-    private var dsBufFbo = 0; private var dsBufTexId = 0
-    private var dsBufW = 0; private var dsBufH = 0
-    private var usBufFbo = 0; private var usBufTexId = 0
-    private var usBufW = 0; private var usBufH = 0
 
     private var texId = 0
 
@@ -176,6 +161,54 @@ class RawPipeline : GLSurfaceView.Renderer {
     private var lastBlackPoint = 0f
     private var lastShadowComp = 50f
     private var shCurveDirty = true
+
+    // ---- 自动欠曝校正（小图直方图全局曲线 + 1/8 分辨率局部增益图） ----
+    @Volatile var autoUnderexposeEnabled = false
+        set(value) {
+            field = value
+            autoForceMeter = true
+        }
+    @Volatile var autoUnderexposeStrength: Float = 0.55f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            autoCurveDirty = true
+        }
+    @Volatile private var autoForceMeter = true
+    @Volatile private var autoCurveDirty = true
+    private var autoMeterInit = false
+    private var autoMeterFrame = 0
+    private var autoPMid = 0.18f
+    private var autoPLow = 0f
+    private var autoPHigh = 1f
+
+    private var progAutoMeter = 0
+    private var progAutoLuma = 0
+    private var progAutoBilateral = 0
+    private var progAutoGain = 0
+    private lateinit var uniAutoMeter: AutoMeterUniforms
+    private lateinit var uniAutoLuma: AutoLumaUniforms
+    private lateinit var uniAutoBilateral: AutoBilateralUniforms
+    private lateinit var uniAutoGain: AutoGainUniforms
+
+    private var autoCurveTexId = 0
+    private var autoMeterFbo = 0
+    private var autoMeterTexId = 0
+    private var autoLumaFbo = 0
+    private var autoLumaTexId = 0
+    private var autoLumaW = 0
+    private var autoLumaH = 0
+    private var autoSmoothFbo = 0
+    private var autoSmoothTexId = 0
+    private var autoSmoothW = 0
+    private var autoSmoothH = 0
+    private var autoGainFbo = 0
+    private var autoGainTexId = 0
+    private var autoGainW = 0
+    private var autoGainH = 0
+    private var autoReadBuf: ByteBuffer? = null
+    private var autoMeterPbo = 0
+    private var autoMeterSync = 0L
+    private var autoMeterPending = false
 
     // ---- LSC 镜头阴影校正 ----
     @Volatile var lscGainMap: FloatArray? = null
@@ -440,9 +473,10 @@ class RawPipeline : GLSurfaceView.Renderer {
     private class ToneMapUniforms(val id: Int) {
         var aPos = 0; var aTexCoord = 0
         var uInputTex = 0; var uToneMapD = 0; var uToneMapE = 0
-        var uExpScale = 0; var uHlComp = 0; var uHlThreshold = 0
+        var uExpScale = 0
         var uBlack = 0; var uShadowComp = 0
-        var uContrast = 0; var uAvg = 0; var uAutoContrast = 0; var uShCurve = 0
+        var uShCurve = 0
+        var uAutoEnable = 0; var uAutoCurve = 0; var uAutoGain = 0
         var uAspectScale = 0; var uOrientation = 0; var uMirror = 0
 
         fun lookup() {
@@ -452,14 +486,12 @@ class RawPipeline : GLSurfaceView.Renderer {
             uToneMapD = GLES30.glGetUniformLocation(id, "uToneMapD")
             uToneMapE = GLES30.glGetUniformLocation(id, "uToneMapE")
             uExpScale = GLES30.glGetUniformLocation(id, "uExpScale")
-            uHlComp = GLES30.glGetUniformLocation(id, "uHlComp")
-            uHlThreshold = GLES30.glGetUniformLocation(id, "uHlThreshold")
             uBlack = GLES30.glGetUniformLocation(id, "uBlack")
             uShadowComp = GLES30.glGetUniformLocation(id, "uShadowComp")
-            uContrast = GLES30.glGetUniformLocation(id, "uContrast")
-            uAvg = GLES30.glGetUniformLocation(id, "uAvg")
-            uAutoContrast = GLES30.glGetUniformLocation(id, "uAutoContrast")
             uShCurve = GLES30.glGetUniformLocation(id, "uShCurve")
+            uAutoEnable = GLES30.glGetUniformLocation(id, "uAutoEnable")
+            uAutoCurve = GLES30.glGetUniformLocation(id, "uAutoCurve")
+            uAutoGain = GLES30.glGetUniformLocation(id, "uAutoGain")
             uAspectScale = GLES30.glGetUniformLocation(id, "uAspectScale")
             uOrientation = GLES30.glGetUniformLocation(id, "uOrientation")
             uMirror = GLES30.glGetUniformLocation(id, "uMirror")
@@ -467,6 +499,70 @@ class RawPipeline : GLSurfaceView.Renderer {
     }
 
     private lateinit var uniToneMap: ToneMapUniforms
+
+    // ---- 自动欠曝校正 Pass Uniforms ----
+    private class AutoMeterUniforms(val id: Int) {
+        var aPos = 0; var aTexCoord = 0
+        var uInputTex = 0; var uOutSize = 0
+        var uAspectScale = 0; var uOrientation = 0; var uMirror = 0
+        fun lookup() {
+            aPos = GLES30.glGetAttribLocation(id, "aPos")
+            aTexCoord = GLES30.glGetAttribLocation(id, "aTexCoord")
+            uInputTex = GLES30.glGetUniformLocation(id, "uInputTex")
+            uOutSize = GLES30.glGetUniformLocation(id, "uOutSize")
+            uAspectScale = GLES30.glGetUniformLocation(id, "uAspectScale")
+            uOrientation = GLES30.glGetUniformLocation(id, "uOrientation")
+            uMirror = GLES30.glGetUniformLocation(id, "uMirror")
+        }
+    }
+
+    private class AutoLumaUniforms(val id: Int) {
+        var aPos = 0; var aTexCoord = 0
+        var uInputTex = 0; var uOutSize = 0
+        var uAspectScale = 0; var uOrientation = 0; var uMirror = 0
+        fun lookup() {
+            aPos = GLES30.glGetAttribLocation(id, "aPos")
+            aTexCoord = GLES30.glGetAttribLocation(id, "aTexCoord")
+            uInputTex = GLES30.glGetUniformLocation(id, "uInputTex")
+            uOutSize = GLES30.glGetUniformLocation(id, "uOutSize")
+            uAspectScale = GLES30.glGetUniformLocation(id, "uAspectScale")
+            uOrientation = GLES30.glGetUniformLocation(id, "uOrientation")
+            uMirror = GLES30.glGetUniformLocation(id, "uMirror")
+        }
+    }
+
+    private class AutoBilateralUniforms(val id: Int) {
+        var aPos = 0; var aTexCoord = 0
+        var uInputTex = 0; var uTexel = 0; var uSigmaR = 0
+        var uAspectScale = 0; var uOrientation = 0; var uMirror = 0
+        fun lookup() {
+            aPos = GLES30.glGetAttribLocation(id, "aPos")
+            aTexCoord = GLES30.glGetAttribLocation(id, "aTexCoord")
+            uInputTex = GLES30.glGetUniformLocation(id, "uInputTex")
+            uTexel = GLES30.glGetUniformLocation(id, "uTexel")
+            uSigmaR = GLES30.glGetUniformLocation(id, "uSigmaR")
+            uAspectScale = GLES30.glGetUniformLocation(id, "uAspectScale")
+            uOrientation = GLES30.glGetUniformLocation(id, "uOrientation")
+            uMirror = GLES30.glGetUniformLocation(id, "uMirror")
+        }
+    }
+
+    private class AutoGainUniforms(val id: Int) {
+        var aPos = 0; var aTexCoord = 0
+        var uIllumTex = 0; var uMid = 0; var uStrength = 0; var uMaxLocalEV = 0
+        var uAspectScale = 0; var uOrientation = 0; var uMirror = 0
+        fun lookup() {
+            aPos = GLES30.glGetAttribLocation(id, "aPos")
+            aTexCoord = GLES30.glGetAttribLocation(id, "aTexCoord")
+            uIllumTex = GLES30.glGetUniformLocation(id, "uIllumTex")
+            uMid = GLES30.glGetUniformLocation(id, "uMid")
+            uStrength = GLES30.glGetUniformLocation(id, "uStrength")
+            uMaxLocalEV = GLES30.glGetUniformLocation(id, "uMaxLocalEV")
+            uAspectScale = GLES30.glGetUniformLocation(id, "uAspectScale")
+            uOrientation = GLES30.glGetUniformLocation(id, "uOrientation")
+            uMirror = GLES30.glGetUniformLocation(id, "uMirror")
+        }
+    }
 
     // ---- GL 初始化回调（GPU 多帧融合等需 context 就绪后初始化） ----
     var onGluReady: (() -> Unit)? = null
@@ -508,11 +604,18 @@ class RawPipeline : GLSurfaceView.Renderer {
         toneMapBufFbo = 0; toneMapBufTexId = 0; toneMapBufW = 0; toneMapBufH = 0
         curveBufFbo = 0; curveBufTexId = 0; curveBufW = 0; curveBufH = 0
         gammaBufFbo = 0; gammaBufTexId = 0; gammaBufW = 0; gammaBufH = 0
-        dsBufFbo = 0; dsBufTexId = 0; dsBufW = 0; dsBufH = 0
-        usBufFbo = 0; usBufTexId = 0; usBufW = 0; usBufH = 0
         bayerDsBufFbo = 0; bayerDsBufTexId = 0; bayerDsBufW = 0; bayerDsBufH = 0
 
         shCurveTexId = 0; shCurveDirty = true
+
+        autoForceMeter = true; autoCurveDirty = true
+        autoMeterInit = false; autoMeterFrame = 0
+        autoPMid = 0.18f; autoPLow = 0f; autoPHigh = 1f
+        autoMeterPbo = 0; autoMeterSync = 0L; autoMeterPending = false
+        autoCurveTexId = 0; autoMeterFbo = 0; autoMeterTexId = 0
+        autoLumaFbo = 0; autoLumaTexId = 0; autoLumaW = 0; autoLumaH = 0
+        autoSmoothFbo = 0; autoSmoothTexId = 0; autoSmoothW = 0; autoSmoothH = 0
+        autoGainFbo = 0; autoGainTexId = 0; autoGainW = 0; autoGainH = 0
 
         progBlit = createProgram(BLIT_VS, BLIT_FS)
 
@@ -551,6 +654,15 @@ class RawPipeline : GLSurfaceView.Renderer {
 
         progGamma = createProgram(VS, GAMMA_FS)
         uniGamma = GammaUniforms(progGamma).also { it.lookup() }
+
+        progAutoMeter = createProgram(VS, AUTO_METER_FS)
+        uniAutoMeter = AutoMeterUniforms(progAutoMeter).also { it.lookup() }
+        progAutoLuma = createProgram(VS, AUTO_LUMA_DS_FS)
+        uniAutoLuma = AutoLumaUniforms(progAutoLuma).also { it.lookup() }
+        progAutoBilateral = createProgram(VS, AUTO_BILATERAL_FS)
+        uniAutoBilateral = AutoBilateralUniforms(progAutoBilateral).also { it.lookup() }
+        progAutoGain = createProgram(VS, AUTO_GAIN_FS)
+        uniAutoGain = AutoGainUniforms(progAutoGain).also { it.lookup() }
 
         val texs = IntArray(1)
         GLES30.glGenTextures(1, texs, 0)
@@ -602,10 +714,21 @@ class RawPipeline : GLSurfaceView.Renderer {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         uploadIdentityToneCurve()
 
-        // 注意：RCD / 高光重建 / GPU 多帧管线仅拍照时使用，不在预览首帧路径上编译，
+        // 自动欠曝校正曲线 LUT (1024x1, R16F, LINEAR)
+        val autoTexs = IntArray(1)
+        GLES30.glGenTextures(1, autoTexs, 0)
+        autoCurveTexId = autoTexs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoCurveTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        val identityLut = FloatArray(AutoExposure.LUT_SIZE) { it.toFloat() / (AutoExposure.LUT_SIZE - 1) }
+        uploadAutoCurveLUT(identityLut)
+        autoCurveDirty = false
+
+        // 注意：RCD / GPU 多帧管线仅拍照时使用，不在预览首帧路径上编译，
         // 改为首次使用时惰性初始化（见 renderCaptureToBitmap / gpuAlignMerge），以缩短启动到首帧的时间。
-        // 但上下文重建时需作废旧的高光重建程序名，确保下次使用时重建。
-        hrEngine.release()
 
         // 色调曲线纹理等预览必需项（onGluReady 回调内完成），GPU 多帧初始化已移出
         onGluReady?.invoke()
@@ -971,34 +1094,6 @@ class RawPipeline : GLSurfaceView.Renderer {
         shCurveDirty = false
     }
 
-    /** ③ 稀疏采样 raw 数据更新平均亮度锚点（每约 8 帧一次，GL 线程）。 */
-    private fun updateLumaAvg() {
-        val buf = rawBuffer ?: return
-        val w = rawW; val h = rawH
-        if (w <= 0 || h <= 0) return
-        val shortBuf = buf.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
-        val stepX = (w / 24).coerceAtLeast(1)
-        val stepY = (h / 16).coerceAtLeast(1)
-        var sum = 0.0; var n = 0
-        val bl = (blackLevelR + blackLevelOffset).toInt()
-        val wl = if (whiteLevel > 0f) whiteLevel else 1023f
-        var pos = 0
-        var y = 0
-        while (y < h) {
-            var x = 0
-            while (x < w) {
-                val v = (shortBuf.get(pos).toInt() and 0xFFFF) - bl
-                if (v > 0) { sum += v; n++ }
-                pos += stepX; x += stepX
-            }
-            pos += (stepY - 1) * w; y += stepY
-        }
-        if (n > 0) {
-            val avg = ((sum / n) / wl).toFloat()
-            lumaAvg = lumaAvg * 0.7f + avg * 0.3f
-        }
-    }
-
     // ====================== 预览渲染 ======================
 
     override fun onDrawFrame(gl: GL10?) {
@@ -1205,19 +1300,15 @@ class RawPipeline : GLSurfaceView.Renderer {
 
         drawQuadRaw(uniCcm.aPos, uniCcm.aTexCoord)
 
-        // ---- Pass 5.5: 跳过降采样/高光重建/上采样（预览省电）----
         val toneMapInputTexId = ccmBufTexId
-
-        // ---- ③ 自适应对比度：周期性稀疏采样 raw 更新平均亮度 ----
-        if (autoContrast) {
-            lumaAvgFrame++
-            if (lumaAvgFrame % 8 == 0) updateLumaAvg()
-        }
 
         // ---- ② 黑点/阴影曲线 LUT 重建（参数变化时）----
         if (shCurveDirty || lastBlackPoint != blackPoint || lastShadowComp != shadowComp) {
             rebuildShadowCurveLUT()
         }
+
+        // 自动欠曝校正：生成全局曲线 + 局部增益图（在色调映射前应用）
+        runAutoStages(toneMapInputTexId, w, h, forceMeter = false)
 
         // ---- Pass 6: 线性域复合色调映射（①②③）----
         ensureToneMapBufFbo(w, h)
@@ -1243,13 +1334,9 @@ class RawPipeline : GLSurfaceView.Renderer {
         GLES30.glUniform1f(uniToneMap.uToneMapD, toneMapD)
         GLES30.glUniform1f(uniToneMap.uToneMapE, toneMapE)
         GLES30.glUniform1f(uniToneMap.uExpScale, Math.pow(2.0, exposureComp.toDouble()).toFloat())
-        GLES30.glUniform1f(uniToneMap.uHlComp, hlComp)
-        GLES30.glUniform1f(uniToneMap.uHlThreshold, hlThreshold)
         GLES30.glUniform1f(uniToneMap.uBlack, (blackPoint / 100f).coerceIn(-2f, 2f) * 0.2f)
         GLES30.glUniform1f(uniToneMap.uShadowComp, shadowComp)
-        GLES30.glUniform1f(uniToneMap.uContrast, contrast)
-        GLES30.glUniform1f(uniToneMap.uAvg, lumaAvg)
-        GLES30.glUniform1f(uniToneMap.uAutoContrast, if (autoContrast) 1f else 0f)
+        bindAutoToneMapTextures()
 
         drawQuadRaw(uniToneMap.aPos, uniToneMap.aTexCoord)
 
@@ -1533,6 +1620,288 @@ class RawPipeline : GLSurfaceView.Renderer {
 
     // ====================== 色调映射中间 FBO ======================
 
+    // ====================== 自动欠曝校正 ======================
+
+    private fun uploadAutoCurveLUT(lut: FloatArray) {
+        if (autoCurveTexId == 0) return
+        val n = lut.size
+        val half = ByteBuffer.allocateDirect(n * 2).order(ByteOrder.nativeOrder())
+        val hb = half.asShortBuffer()
+        for (i in 0 until n) hb.put(floatToHalf(lut[i]).toShort())
+        hb.rewind(); half.rewind()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoCurveTexId)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GL_R16F, n, 1, 0, GLES30.GL_RED, GL_HALF_FLOAT, half)
+    }
+
+    private fun rebuildAutoCurveLUT() {
+        val lut = AutoExposure.buildCurveLut(autoPMid, autoUnderexposeStrength, AutoExposure.LUT_SIZE)
+        uploadAutoCurveLUT(lut)
+        autoCurveDirty = false
+    }
+
+    private fun ensureAutoMeterFbo() {
+        if (autoMeterTexId != 0 && autoMeterFbo != 0) return
+        val texs = IntArray(1)
+        GLES30.glGenTextures(1, texs, 0)
+        autoMeterTexId = texs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoMeterTexId)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            AutoExposure.METER_W, AutoExposure.METER_H, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        val fbos = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        autoMeterFbo = fbos[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, autoMeterFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, autoMeterTexId, 0)
+        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            throw RuntimeException("AutoMeter FBO incomplete")
+        }
+        if (autoMeterPbo == 0) {
+            val bufs = IntArray(1)
+            GLES30.glGenBuffers(1, bufs, 0)
+            autoMeterPbo = bufs[0]
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, autoMeterPbo)
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER,
+                AutoExposure.METER_W * AutoExposure.METER_H * 4, null, GLES30.GL_STREAM_READ)
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+    }
+
+    private fun createAutoR16Fbo(w: Int, h: Int): Pair<Int, Int> {
+        val texs = IntArray(1)
+        GLES30.glGenTextures(1, texs, 0)
+        val texId = texs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GL_R16F, w, h, 0,
+            GLES30.GL_RED, GL_HALF_FLOAT, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        val fbos = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        val fboId = fbos[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, texId, 0)
+        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            throw RuntimeException("Auto FBO incomplete")
+        }
+        return Pair(fboId, texId)
+    }
+
+    private fun ensureAutoAuxFbos(w: Int, h: Int) {
+        if (autoLumaTexId != 0 && autoLumaW == w && autoLumaH == h) return
+        if (autoLumaTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(autoLumaTexId), 0)
+        if (autoLumaFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(autoLumaFbo), 0)
+        if (autoSmoothTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(autoSmoothTexId), 0)
+        if (autoSmoothFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(autoSmoothFbo), 0)
+        if (autoGainTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(autoGainTexId), 0)
+        if (autoGainFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(autoGainFbo), 0)
+
+        val luma = createAutoR16Fbo(w, h)
+        autoLumaFbo = luma.first; autoLumaTexId = luma.second
+        autoLumaW = w; autoLumaH = h
+        val smooth = createAutoR16Fbo(w, h)
+        autoSmoothFbo = smooth.first; autoSmoothTexId = smooth.second
+        autoSmoothW = w; autoSmoothH = h
+        val gain = createAutoR16Fbo(w, h)
+        autoGainFbo = gain.first; autoGainTexId = gain.second
+        autoGainW = w; autoGainH = h
+    }
+
+    /** 渲染 64x64 亮度统计图到 autoMeterFbo（不读回）。 */
+    private fun renderAutoMeter(inputTexId: Int) {
+        ensureAutoMeterFbo()
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, autoMeterFbo)
+        GLES30.glViewport(0, 0, AutoExposure.METER_W, AutoExposure.METER_H)
+        GLES30.glUseProgram(progAutoMeter)
+        GLES30.glUniform2f(uniAutoMeter.uAspectScale, 1f, 1f)
+        GLES30.glUniform1i(uniAutoMeter.uOrientation, 0)
+        GLES30.glUniform1i(uniAutoMeter.uMirror, 0)
+        GLES30.glUniform2f(uniAutoMeter.uOutSize,
+            AutoExposure.METER_W.toFloat(), AutoExposure.METER_H.toFloat())
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTexId)
+        GLES30.glUniform1i(uniAutoMeter.uInputTex, 0)
+        drawQuadRaw(uniAutoMeter.aPos, uniAutoMeter.aTexCoord)
+    }
+
+    /** 处理读回的亮度样本，计算分位数并更新全局曲线（快速响应 + 时间平滑）。 */
+    private fun applyAutoHistogram(buf: ByteBuffer) {
+        val count = AutoExposure.METER_W * AutoExposure.METER_H
+        val hist = IntArray(256)
+        var off = 0
+        for (i in 0 until count) {
+            val enc = (buf.get(off).toInt() and 0xFF) / 255f
+            val luma = enc * enc
+            val bin = (luma * 255f + 0.5f).toInt().coerceIn(0, 255)
+            hist[bin]++
+            off += 4
+        }
+        val pLow = AutoExposure.percentile(hist, count, 0.005f)
+        val pMid = AutoExposure.percentile(hist, count, 0.50f)
+        val pHigh = AutoExposure.percentile(hist, count, 0.995f)
+        if (autoMeterInit) {
+            // 场景大幅变化时快速跟随，小幅变化时平滑抑制抖动
+            val diff = kotlin.math.abs(pMid - autoPMid)
+            val alpha = if (diff > 0.03f || diff > autoPMid * 0.35f) 0.6f else 0.3f
+            autoPMid = autoPMid * (1f - alpha) + pMid * alpha
+            autoPLow = autoPLow * (1f - alpha) + pLow * alpha
+            autoPHigh = autoPHigh * (1f - alpha) + pHigh * alpha
+        } else {
+            autoPMid = pMid; autoPLow = pLow; autoPHigh = pHigh
+            autoMeterInit = true
+        }
+        autoPMid = autoPMid.coerceIn(0.0005f, 1f)
+        autoPLow = autoPLow.coerceIn(0f, 1f)
+        autoPHigh = autoPHigh.coerceIn(0f, 1f)
+        rebuildAutoCurveLUT()
+    }
+
+    /** 同步测光（首次启用 / 拍照路径兜底），立即得到结果。 */
+    private fun updateAutoMeteringSync(inputTexId: Int) {
+        renderAutoMeter(inputTexId)
+        val count = AutoExposure.METER_W * AutoExposure.METER_H
+        val buf = autoReadBuf ?: ByteBuffer.allocateDirect(count * 4)
+            .order(ByteOrder.nativeOrder()).also { autoReadBuf = it }
+        buf.position(0)
+        GLES30.glReadPixels(0, 0, AutoExposure.METER_W, AutoExposure.METER_H,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+        applyAutoHistogram(buf)
+    }
+
+    /** 异步测光：渲染到 FBO 后用 PBO + fence 在后续帧非阻塞取回，避免 glReadPixels 卡住渲染线程。 */
+    private fun issueAutoMetering(inputTexId: Int) {
+        if (autoMeterPending) return
+        renderAutoMeter(inputTexId)
+        ensureAutoMeterFbo()
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, autoMeterPbo)
+        GLES30.glReadPixels(0, 0, AutoExposure.METER_W, AutoExposure.METER_H,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        autoMeterSync = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+        autoMeterPending = true
+    }
+
+    /** 每帧轮询异步测光结果，已就绪才映射 PBO 读取。 */
+    private fun pollAutoMetering() {
+        if (!autoMeterPending) return
+        val sync = autoMeterSync
+        if (sync == 0L) { autoMeterPending = false; return }
+        val status = GLES30.glClientWaitSync(sync, 0, 0L)
+        if (status == GLES30.GL_ALREADY_SIGNALED || status == GLES30.GL_CONDITION_SATISFIED) {
+            GLES30.glDeleteSync(sync)
+            autoMeterSync = 0L
+            autoMeterPending = false
+            val size = AutoExposure.METER_W * AutoExposure.METER_H * 4
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, autoMeterPbo)
+            val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, size, GLES30.GL_MAP_READ_BIT)
+            if (mapped is ByteBuffer) {
+                mapped.position(0)
+                applyAutoHistogram(mapped)
+            }
+            GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        } else if (status == GLES30.GL_WAIT_FAILED) {
+            GLES30.glDeleteSync(sync)
+            autoMeterSync = 0L
+            autoMeterPending = false
+        }
+    }
+
+    /**
+     * 生成局部增益图：线性 RGB → 1/8 亮度 → 双边平滑 → log 域增益。
+     * 每帧在预览和拍照路径各调用一次，输入为 CCM 之后的线性 RGB。
+     */
+    private fun runAutoStages(inputTexId: Int, w: Int, h: Int, forceMeter: Boolean) {
+        if (!autoUnderexposeEnabled) return
+        pollAutoMetering()
+        if (forceMeter) {
+            // 拍照路径：同步测光一次，保证成片使用当前场景参数
+            autoForceMeter = false
+            autoMeterFrame = 0
+            updateAutoMeteringSync(inputTexId)
+        } else if (autoForceMeter && !autoMeterPending) {
+            autoForceMeter = false
+            autoMeterFrame = 0
+            if (!autoMeterInit) updateAutoMeteringSync(inputTexId) else issueAutoMetering(inputTexId)
+        } else {
+            autoMeterFrame++
+            if (autoMeterFrame >= 2 && !autoMeterPending) {
+                autoMeterFrame = 0
+                issueAutoMetering(inputTexId)
+            }
+        }
+        if (autoCurveDirty && autoMeterInit) rebuildAutoCurveLUT()
+        if (!autoMeterInit) return
+
+        val w8 = (w / 8).coerceAtLeast(2)
+        val h8 = (h / 8).coerceAtLeast(2)
+        ensureAutoAuxFbos(w8, h8)
+
+        // 1/8 亮度下采样
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, autoLumaFbo)
+        GLES30.glViewport(0, 0, w8, h8)
+        GLES30.glUseProgram(progAutoLuma)
+        GLES30.glUniform2f(uniAutoLuma.uAspectScale, 1f, 1f)
+        GLES30.glUniform1i(uniAutoLuma.uOrientation, 0)
+        GLES30.glUniform1i(uniAutoLuma.uMirror, 0)
+        GLES30.glUniform2f(uniAutoLuma.uOutSize, w8.toFloat(), h8.toFloat())
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTexId)
+        GLES30.glUniform1i(uniAutoLuma.uInputTex, 0)
+        drawQuadRaw(uniAutoLuma.aPos, uniAutoLuma.aTexCoord)
+
+        // log 域双边平滑（5x5，固定半径）
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, autoSmoothFbo)
+        GLES30.glViewport(0, 0, w8, h8)
+        GLES30.glUseProgram(progAutoBilateral)
+        GLES30.glUniform2f(uniAutoBilateral.uAspectScale, 1f, 1f)
+        GLES30.glUniform1i(uniAutoBilateral.uOrientation, 0)
+        GLES30.glUniform1i(uniAutoBilateral.uMirror, 0)
+        GLES30.glUniform2f(uniAutoBilateral.uTexel, 1f / w8, 1f / h8)
+        GLES30.glUniform1f(uniAutoBilateral.uSigmaR, 0.35f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoLumaTexId)
+        GLES30.glUniform1i(uniAutoBilateral.uInputTex, 0)
+        drawQuadRaw(uniAutoBilateral.aPos, uniAutoBilateral.aTexCoord)
+
+        // 局部增益图（相对场景中位亮度，只提亮暗部，带高光/噪声门限）
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, autoGainFbo)
+        GLES30.glViewport(0, 0, w8, h8)
+        GLES30.glUseProgram(progAutoGain)
+        GLES30.glUniform2f(uniAutoGain.uAspectScale, 1f, 1f)
+        GLES30.glUniform1i(uniAutoGain.uOrientation, 0)
+        GLES30.glUniform1i(uniAutoGain.uMirror, 0)
+        GLES30.glUniform1f(uniAutoGain.uMid, autoPMid)
+        GLES30.glUniform1f(uniAutoGain.uStrength, autoUnderexposeStrength)
+        GLES30.glUniform1f(uniAutoGain.uMaxLocalEV, AutoExposure.MAX_LOCAL_EV)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoSmoothTexId)
+        GLES30.glUniform1i(uniAutoGain.uIllumTex, 0)
+        drawQuadRaw(uniAutoGain.aPos, uniAutoGain.aTexCoord)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun bindAutoToneMapTextures() {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoCurveTexId)
+        GLES30.glUniform1i(uniToneMap.uAutoCurve, 4)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, autoGainTexId)
+        GLES30.glUniform1i(uniToneMap.uAutoGain, 5)
+        val on = autoUnderexposeEnabled && autoMeterInit && autoGainTexId != 0
+        GLES30.glUniform1f(uniToneMap.uAutoEnable, if (on) 1f else 0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
     private fun ensureToneMapBufFbo(w: Int, h: Int) {
         if (toneMapBufTexId != 0 && toneMapBufW == w && toneMapBufH == h) return
         if (toneMapBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(toneMapBufTexId), 0); toneMapBufTexId = 0 }
@@ -1589,56 +1958,6 @@ class RawPipeline : GLSurfaceView.Renderer {
         curveBufW = w; curveBufH = h
     }
 
-    // ====================== 降采样 / 上采样 FBO ======================
-
-    private fun ensureDsBufFbo(w: Int, h: Int) {
-        if (dsBufTexId != 0 && dsBufW == w && dsBufH == h) return
-        if (dsBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(dsBufTexId), 0); dsBufTexId = 0 }
-        if (dsBufFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(dsBufFbo), 0); dsBufFbo = 0 }
-        dsBufW = w; dsBufH = h
-        val texs = IntArray(1)
-        GLES30.glGenTextures(1, texs, 0)
-        dsBufTexId = texs[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, dsBufTexId)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
-        dsBufFbo = fbos[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dsBufFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, dsBufTexId, 0)
-        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            throw RuntimeException("DS FBO incomplete")
-        }
-    }
-
-    private fun ensureUsBufFbo(w: Int, h: Int) {
-        if (usBufTexId != 0 && usBufW == w && usBufH == h) return
-        if (usBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(usBufTexId), 0); usBufTexId = 0 }
-        if (usBufFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(usBufFbo), 0); usBufFbo = 0 }
-        usBufW = w; usBufH = h
-        val texs = IntArray(1)
-        GLES30.glGenTextures(1, texs, 0)
-        usBufTexId = texs[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, usBufTexId)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
-        usBufFbo = fbos[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, usBufFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, usBufTexId, 0)
-        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            throw RuntimeException("US FBO incomplete")
-        }
-    }
-
     // ====================== sRGB Gamma 中间 FBO ======================
 
     private fun ensureGammaBufFbo(w: Int, h: Int) {
@@ -1690,7 +2009,6 @@ class RawPipeline : GLSurfaceView.Renderer {
 
         // 惰性初始化拍照专用管线：从预览首帧路径移出，缩短启动时间
         if (!rcdInitialized) initRcd()
-        if (highlightReconstructionEnabled) hrEngine.init()
 
         val rotated = (orientation == 90 || orientation == 270)
         val fullOutW = if (rotated) h else w
@@ -1780,14 +2098,10 @@ class RawPipeline : GLSurfaceView.Renderer {
         GLES30.glUniformMatrix3fv(uniCcm.uCCM, 1, false, ccm, 0)
         drawQuadRaw(uniCcm.aPos, uniCcm.aTexCoord)
 
-        // 高光重建: toneMapBufTexId → hr result（可选）
-        val captureToneMapInputTexId = if (highlightReconstructionEnabled) {
-            hrEngine.render(toneMapBufTexId, w, h)
-        } else {
-            toneMapBufTexId
-        }
+        // 自动欠曝校正：拍照路径从同一线性 RGB 输入重新生成局部增益图
+        runAutoStages(toneMapBufTexId, w, h, forceMeter = true)
 
-        // 色调映射: captureToneMapInputTexId → curveBufTexId
+        // 色调映射: toneMapBufTexId → curveBufTexId
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, curveBufFbo)
         GLES30.glViewport(0, 0, w, h)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -1796,7 +2110,7 @@ class RawPipeline : GLSurfaceView.Renderer {
         GLES30.glUniform1i(uniToneMap.uOrientation, 0)
         GLES30.glUniform1i(uniToneMap.uMirror, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, captureToneMapInputTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, toneMapBufTexId)
         GLES30.glUniform1i(uniToneMap.uInputTex, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         if (shCurveTexId != 0) GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shCurveTexId)
@@ -1805,13 +2119,9 @@ class RawPipeline : GLSurfaceView.Renderer {
         GLES30.glUniform1f(uniToneMap.uToneMapD, toneMapD)
         GLES30.glUniform1f(uniToneMap.uToneMapE, toneMapE)
         GLES30.glUniform1f(uniToneMap.uExpScale, Math.pow(2.0, exposureComp.toDouble()).toFloat())
-        GLES30.glUniform1f(uniToneMap.uHlComp, hlComp)
-        GLES30.glUniform1f(uniToneMap.uHlThreshold, hlThreshold)
         GLES30.glUniform1f(uniToneMap.uBlack, (blackPoint / 100f).coerceIn(-2f, 2f) * 0.2f)
         GLES30.glUniform1f(uniToneMap.uShadowComp, shadowComp)
-        GLES30.glUniform1f(uniToneMap.uContrast, contrast)
-        GLES30.glUniform1f(uniToneMap.uAvg, lumaAvg)
-        GLES30.glUniform1f(uniToneMap.uAutoContrast, if (autoContrast) 1f else 0f)
+        bindAutoToneMapTextures()
         drawQuadRaw(uniToneMap.aPos, uniToneMap.aTexCoord)
 
         // 色调曲线: curveBufTexId → gammaBufTexId
@@ -2185,10 +2495,6 @@ class RawPipeline : GLSurfaceView.Renderer {
         if (toneCurveTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(toneCurveTexId), 0); toneCurveTexId = 0 }
         if (shCurveTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(shCurveTexId), 0); shCurveTexId = 0 }
         if (progBlit != 0) { GLES30.glDeleteProgram(progBlit); progBlit = 0 }
-        if (dsBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(dsBufTexId), 0); dsBufTexId = 0 }
-        if (dsBufFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(dsBufFbo), 0); dsBufFbo = 0 }
-        if (usBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(usBufTexId), 0); usBufTexId = 0 }
-        if (usBufFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(usBufFbo), 0); usBufFbo = 0 }
         if (rcdRawTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(rcdRawTexId), 0); rcdRawTexId = 0 }
         if (rcdOutTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(rcdOutTexId), 0); rcdOutTexId = 0 }
         if (rcdSsbo[0] != 0) { GLES31.glDeleteBuffers(9, rcdSsbo, 0); rcdSsbo.fill(0) }
@@ -2229,7 +2535,22 @@ class RawPipeline : GLSurfaceView.Renderer {
         if (gammaBufTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(gammaBufTexId), 0); gammaBufTexId = 0 }
         if (gammaBufFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(gammaBufFbo), 0); gammaBufFbo = 0 }
         if (progGamma != 0) { GLES30.glDeleteProgram(progGamma); progGamma = 0 }
-        hrEngine.release()
+        if (autoCurveTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(autoCurveTexId), 0); autoCurveTexId = 0 }
+        if (autoMeterTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(autoMeterTexId), 0); autoMeterTexId = 0 }
+        if (autoMeterFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(autoMeterFbo), 0); autoMeterFbo = 0 }
+        if (autoLumaTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(autoLumaTexId), 0); autoLumaTexId = 0 }
+        if (autoLumaFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(autoLumaFbo), 0); autoLumaFbo = 0 }
+        if (autoSmoothTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(autoSmoothTexId), 0); autoSmoothTexId = 0 }
+        if (autoSmoothFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(autoSmoothFbo), 0); autoSmoothFbo = 0 }
+        if (autoGainTexId != 0) { GLES30.glDeleteTextures(1, intArrayOf(autoGainTexId), 0); autoGainTexId = 0 }
+        if (autoGainFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(autoGainFbo), 0); autoGainFbo = 0 }
+        if (autoMeterSync != 0L) { GLES30.glDeleteSync(autoMeterSync); autoMeterSync = 0L }
+        if (autoMeterPbo != 0) { GLES30.glDeleteBuffers(1, intArrayOf(autoMeterPbo), 0); autoMeterPbo = 0 }
+        autoMeterPending = false
+        if (progAutoMeter != 0) { GLES30.glDeleteProgram(progAutoMeter); progAutoMeter = 0 }
+        if (progAutoLuma != 0) { GLES30.glDeleteProgram(progAutoLuma); progAutoLuma = 0 }
+        if (progAutoBilateral != 0) { GLES30.glDeleteProgram(progAutoBilateral); progAutoBilateral = 0 }
+        if (progAutoGain != 0) { GLES30.glDeleteProgram(progAutoGain); progAutoGain = 0 }
     }
 
     // ====================== GL 工具 ======================
@@ -2557,7 +2878,115 @@ void main() {
 }
 """.trimIndent()
 
-    // ===== 线性域复合色调映射（RawTherapee ①②③：log高光肩部 + 黑点曲线 + 自适应对比度）=====
+    // ===== 线性域复合色调映射（RawTherapee 风格：曝光 + 黑点/阴影曲线）=====
+    // ===== 自动欠曝校正：64x64 亮度统计（sqrt 编码进 RGBA8 提高暗部精度） =====
+    private val AUTO_METER_FS = """
+#version 300 es
+precision highp float;
+uniform highp sampler2D uInputTex;
+uniform vec2 uOutSize;
+in vec2 vUV;
+out vec4 frag;
+
+void main() {
+    vec2 cell = clamp(floor(vUV * uOutSize), vec2(0.0), uOutSize - 1.0);
+    vec2 base = (cell + 0.5) / uOutSize;
+    vec2 stepUV = 1.0 / (uOutSize * 4.0);
+    float sum = 0.0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 uv = clamp(base + (vec2(float(i), float(j)) - 1.5) * stepUV, 0.0, 1.0);
+            vec3 rgb = texture(uInputTex, uv).rgb;
+            float l = max(dot(max(rgb, 0.0), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            sum += sqrt(clamp(l, 0.0, 1.0));
+        }
+    }
+    float v = sum / 16.0;
+    frag = vec4(v, v, v, 1.0);
+}
+""".trimIndent()
+
+    // ===== 自动欠曝校正：1/8 亮度图（4x4 box 下采样） =====
+    private val AUTO_LUMA_DS_FS = """
+#version 300 es
+precision highp float;
+uniform highp sampler2D uInputTex;
+uniform vec2 uOutSize;
+in vec2 vUV;
+out vec4 frag;
+
+void main() {
+    vec2 cell = clamp(floor(vUV * uOutSize), vec2(0.0), uOutSize - 1.0);
+    vec2 base = (cell + 0.5) / uOutSize;
+    vec2 stepUV = 1.0 / (uOutSize * 4.0);
+    float sum = 0.0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 uv = clamp(base + (vec2(float(i), float(j)) - 1.5) * stepUV, 0.0, 1.0);
+            vec3 rgb = texture(uInputTex, uv).rgb;
+            sum += max(dot(max(rgb, 0.0), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        }
+    }
+    frag = vec4(sum / 16.0, 0.0, 0.0, 1.0);
+}
+""".trimIndent()
+
+    // ===== 自动欠曝校正：log 域双边滤波（5x5） =====
+    private val AUTO_BILATERAL_FS = """
+#version 300 es
+precision highp float;
+uniform highp sampler2D uInputTex;
+uniform vec2 uTexel;
+uniform float uSigmaR;
+in vec2 vUV;
+out vec4 frag;
+
+void main() {
+    float c = log(max(texture(uInputTex, vUV).r, 1e-4));
+    float sum = 0.0;
+    float wsum = 0.0;
+    float inv2s = 1.0 / (2.0 * 1.5 * 1.5);
+    float inv2r = 1.0 / (2.0 * uSigmaR * uSigmaR);
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            vec2 uv = vUV + vec2(float(dx), float(dy)) * uTexel;
+            float v = log(max(texture(uInputTex, uv).r, 1e-4));
+            float d = v - c;
+            float ws = exp(-float(dx * dx + dy * dy) * inv2s);
+            float wr = exp(-d * d * inv2r);
+            float w = ws * wr;
+            sum += w * v;
+            wsum += w;
+        }
+    }
+    frag = vec4(exp(sum / max(wsum, 1e-5)), 0.0, 0.0, 1.0);
+}
+""".trimIndent()
+
+    // ===== 自动欠曝校正：局部增益图 =====
+    private val AUTO_GAIN_FS = """
+#version 300 es
+precision highp float;
+uniform highp sampler2D uIllumTex;
+uniform float uMid;
+uniform float uStrength;
+uniform float uMaxLocalEV;
+in vec2 vUV;
+out vec4 frag;
+
+void main() {
+    float illum = max(texture(uIllumTex, vUV).r, 1e-4);
+    float mid = max(uMid, 0.01);
+    float deltaEV = log2(mid / illum);
+    float gainEV = clamp(deltaEV, 0.0, 1.2) * uStrength * uMaxLocalEV;
+    // 极暗区域噪声太大，少提或不提
+    gainEV *= smoothstep(0.0015, 0.012, illum);
+    // 局部高光保护
+    gainEV *= 1.0 - smoothstep(0.75, 1.0, illum);
+    frag = vec4(exp2(gainEV), 0.0, 0.0, 1.0);
+}
+""".trimIndent()
+
     private val TONE_MAP_FS = """
 #version 300 es
 precision highp float;
@@ -2566,54 +2995,45 @@ uniform highp sampler2D uShCurve;
 uniform float uToneMapD;
 uniform float uToneMapE;
 uniform float uExpScale;      // 2^exposureComp
-uniform float uHlComp;        // 高光压缩量 0..100
-uniform float uHlThreshold;   // 高光压缩阈值 0..100
 uniform float uBlack;         // 黑点 b（≈±0.2）
 uniform float uShadowComp;    // 阴影压缩 0..100
-uniform float uContrast;      // 对比度 -100..100
-uniform float uAvg;           // 平均亮度锚点 [0,1]
-uniform float uAutoContrast;  // 1=自适应
 in vec2 vUV;
 out vec4 frag;
 
+uniform float uAutoEnable;
+uniform highp sampler2D uAutoCurve;
+uniform highp sampler2D uAutoGain;
+
 const float SCALE = 65536.0;
-
-// ① log 肩部高光压缩（对照 RawTherapee curves.cc hlCurve，输入 0-65535 线性域）
-float hlCompress(float v, float expScale, float hlComp, float threshold) {
-    float comp = (max(0.0, log2(expScale)) + 1.0) * hlComp / 100.0;
-    if (comp <= 0.0) return expScale;
-    float shoulder = ((SCALE / max(1.0, expScale)) * (threshold / 100.0)) + 0.1;
-    if (v <= shoulder) return expScale;
-    float R = (v - shoulder) * comp / (SCALE - shoulder);
-    return log(1.0 + R * expScale) / R;
-}
-
-// ③ 绕平均亮度的对比度 S 曲线（对比度滑块 -100..100）
-float contrastS(float y, float avg, float c) {
-    float s = c >= 0.0 ? (1.0 + 2.0 * c / 100.0) : (1.0 / (1.0 - 2.0 * c / 100.0));
-    return avg + (y - avg) * s;
-}
 
 void main() {
     // 还原到 0-65535 线性域（WB pass 已归一化到 ~[0,1]）
-    vec3 rgb = texture(uInputTex, vUV).rgb * SCALE;
+    vec3 rgb = texture(uInputTex, vUV).rgb;
+    if (uAutoEnable > 0.5) {
+        float lum0 = max(dot(max(rgb, 0.0), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        // 1) 局部增益（低分辨率增益图双线性上采样），像素本身接近高光时衰减增益
+        float g = texture(uAutoGain, vUV).r;
+        g = mix(g, 1.0, smoothstep(0.75, 1.0, lum0));
+        rgb *= g;
+        // 2) 全局单调 S 曲线，只对亮度做映射，按比例保持色相
+        float lum = max(dot(max(rgb, 0.0), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+        if (lum > 1e-5) {
+            float x = min(lum, 1.0);
+            float mapped = texture(uAutoCurve, vec2(x, 0.5)).r + max(lum - 1.0, 0.0);
+            rgb *= mapped / lum;
+        } else {
+            rgb = vec3(0.0);
+        }
+    }
+    rgb *= SCALE;
     rgb = max(rgb, 0.0);
 
-    // ① 高光 log 肩部 + 曝光（逐通道增益平均）
-    float tf = (hlCompress(rgb.r, uExpScale, uHlComp, uHlThreshold)
-              + hlCompress(rgb.g, uExpScale, uHlComp, uHlThreshold)
-              + hlCompress(rgb.b, uExpScale, uHlComp, uHlThreshold)) / 3.0;
-    rgb *= tf;
+    // ① 曝光
+    rgb *= uExpScale;
 
     // ② 黑点/阴影曲线（亮度域查 LUT，增益是比值故域无关）
     float Y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     rgb *= texture(uShCurve, vec2(clamp(Y / SCALE, 0.0, 1.0), 0.5)).r;
-
-    // ③ 自适应对比度（亮度域，保持色相）
-    Y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-    float y01 = Y / SCALE;
-    float avg = mix(uAvg, 0.18, 1.0 - uAutoContrast);
-    rgb *= contrastS(y01, avg, uContrast) / max(y01, 1e-4);
 
     // 回到 [0,1] 域，收敛（保留原 Reinhard 参数作最终压缩）
     rgb /= SCALE;

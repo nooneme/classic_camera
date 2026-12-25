@@ -82,7 +82,6 @@ app/src/main/java/com/classic/camera/
 ├── CameraController.kt    # Camera2 control / focus / multi-frame burst
 ├── ManualController.kt    # Full manual + semi-auto exposure control
 ├── GpuAlignMerge.kt       # GPU multi-frame alignment & fusion (compute shaders)
-├── FilmicHrEngine.kt      # Filmic highlight-reconstruction engine
 ├── LearnFilterActivity.kt # LUT learning system (MLS fitting)
 ├── ApplyFilterActivity.kt # Apply filters to still photos
 ├── VectorFieldRenderer.kt # 3D vector-field visualization

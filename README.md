@@ -82,7 +82,6 @@ app/src/main/java/com/classic/camera/
 ├── CameraController.kt    # Camera2 控制 / 对焦 / 多帧连拍
 ├── ManualController.kt    # 全手动 + 半自动曝光控制
 ├── GpuAlignMerge.kt       # GPU 多帧对齐与融合（计算着色器）
-├── FilmicHrEngine.kt      # 胶片感高光重建引擎
 ├── LearnFilterActivity.kt # LUT 学习系统（MLS 拟合）
 ├── ApplyFilterActivity.kt # 静态图套用滤镜
 ├── VectorFieldRenderer.kt # 3D 向量场可视化
