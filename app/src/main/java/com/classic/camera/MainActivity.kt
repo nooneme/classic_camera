@@ -262,8 +262,8 @@ class MainActivity : AppCompatActivity() {
                 pipeline?.shadowComp = it.getFloat("shadow_comp", 50f)
             }
             pipeline?.saturation = 1f + it.getFloat("saturation", 50f) / 100f
-            pipeline?.autoUnderexposeEnabled = it.getBoolean("auto_underexpose", false)
-            pipeline?.autoUnderexposeStrength = it.getFloat("auto_underexpose_strength", 55f) / 100f
+            pipeline?.autoUnderexposeEnabled = it.getBoolean("auto_underexpose", true)
+            pipeline?.autoUnderexposeStrength = it.getFloat("auto_underexpose_strength", 0f) / 100f
             colorTempKelvin = it.getInt("color_temp_kelvin", 6500)
             colorTint = it.getInt("color_tint", 0)
             leftSliderParam = MainSliderParam.fromId(
@@ -543,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         MainSliderParam.SHUTTER -> ManualController.SHUTTER_RESOLUTION
         MainSliderParam.ISO -> ManualController.ISO_RESOLUTION
         MainSliderParam.EXPOSURE -> 80
-        MainSliderParam.SHADOW_LIFT -> 200
+        MainSliderParam.SHADOW_LIFT -> 100
         MainSliderParam.SATURATION -> 300
         MainSliderParam.LUT_INTENSITY -> 100
         MainSliderParam.COLOR_TEMP -> 130
@@ -557,13 +557,13 @@ class MainActivity : AppCompatActivity() {
             MainSliderParam.SHUTTER -> shutterProgress
             MainSliderParam.ISO -> isoProgress
             MainSliderParam.EXPOSURE -> ((p.getFloat("exposure_comp", 0f) + 2f) * 20f).roundToInt()
-            MainSliderParam.SHADOW_LIFT -> loadShadowLift(p).roundToInt()
+            MainSliderParam.SHADOW_LIFT -> (loadShadowLift(p) - 100f).roundToInt()
             MainSliderParam.SATURATION -> (p.getFloat("saturation", 50f) + 100f).roundToInt()
             MainSliderParam.LUT_INTENSITY -> (p.getFloat("lut_intensity", 1f) * 100f).roundToInt()
             MainSliderParam.COLOR_TEMP -> ((colorTempKelvin - 2000) / 100)
             MainSliderParam.COLOR_TINT -> colorTint + 100
             MainSliderParam.AUTO_UNDEREXPOSE ->
-                p.getFloat("auto_underexpose_strength", 55f).roundToInt()
+                p.getFloat("auto_underexpose_strength", 0f).roundToInt()
         }
         return pos.coerceIn(0, mainSliderMax(param))
     }
@@ -572,7 +572,7 @@ class MainActivity : AppCompatActivity() {
         MainSliderParam.SHUTTER -> manualController?.shutterProgressToLabel(pos) ?: "?"
         MainSliderParam.ISO -> manualController?.isoProgressToLabel(pos) ?: "?"
         MainSliderParam.EXPOSURE -> "%+.2f EV".format(pos / 20f - 2f)
-        MainSliderParam.SHADOW_LIFT -> pos.toString()
+        MainSliderParam.SHADOW_LIFT -> (pos + 100).toString()
         MainSliderParam.SATURATION -> {
             val o = pos - 100
             if (o >= 0) "+$o" else "$o"
@@ -647,7 +647,7 @@ class MainActivity : AppCompatActivity() {
                 glSurfaceView.queueEvent { pipeline?.exposureComp = ev }
             }
             MainSliderParam.SHADOW_LIFT -> {
-                val (bp, sc) = shadowLiftToParams(pos.toFloat())
+                val (bp, sc) = shadowLiftToParams((pos + 100).toFloat())
                 glSurfaceView.queueEvent {
                     pipeline?.blackPoint = bp
                     pipeline?.shadowComp = sc
@@ -683,7 +683,7 @@ class MainActivity : AppCompatActivity() {
             MainSliderParam.EXPOSURE ->
                 p.edit().putFloat("exposure_comp", pos / 20f - 2f).apply()
             MainSliderParam.SHADOW_LIFT -> {
-                val lift = pos.toFloat()
+                val lift = (pos + 100).toFloat()
                 val (bp, sc) = shadowLiftToParams(lift)
                 p.edit().putFloat("shadow_lift", lift)
                     .putFloat("black_point", bp).putFloat("shadow_comp", sc).apply()
@@ -783,7 +783,8 @@ class MainActivity : AppCompatActivity() {
     private val MULTI_FRAME_MIN = 2
     private val MULTI_FRAME_MAX = 8
 
-    /** 暗部提亮滑块范围：0..200，默认 100 对应旧的黑点 0 / 阴影压缩 50。 */
+    /** 暗部提亮滑块范围：100..200，默认 100（最左）对应旧的黑点 0 / 阴影压缩 50。 */
+    private val SHADOW_LIFT_MIN = 100f
     private val SHADOW_LIFT_DEFAULT = 100f
     private val SHADOW_LIFT_MAX = 200f
 
@@ -795,7 +796,7 @@ class MainActivity : AppCompatActivity() {
      * 黑点全程一条直线，阴影压缩在默认处换斜率，两段均无非法值。
      */
     private fun shadowLiftToParams(lift: Float): Pair<Float, Float> {
-        val s = lift.coerceIn(0f, SHADOW_LIFT_MAX)
+        val s = lift.coerceIn(SHADOW_LIFT_MIN, SHADOW_LIFT_MAX)
         val blackPoint = 200f - 2f * s
         val shadowComp = if (s <= SHADOW_LIFT_DEFAULT) 0.5f * s else 1.5f * s - 100f
         return blackPoint to shadowComp
@@ -804,12 +805,12 @@ class MainActivity : AppCompatActivity() {
     /** 旧偏好值 → 新滑块位置（仅在新 key 不存在时用于迁移），两路反推取平均。 */
     private fun loadShadowLift(prefs: SharedPreferences): Float {
         val saved = prefs.getFloat("shadow_lift", -1f)
-        if (saved >= 0f) return saved.coerceIn(0f, SHADOW_LIFT_MAX)
+        if (saved >= 0f) return saved.coerceIn(SHADOW_LIFT_MIN, SHADOW_LIFT_MAX)
         val bp = prefs.getFloat("black_point", 0f)
         val sc = prefs.getFloat("shadow_comp", 50f)
         val fromBp = (200f - bp) / 2f
         val fromSc = if (sc <= 50f) 2f * sc else (sc + 100f) / 1.5f
-        return ((fromBp + fromSc) / 2f).coerceIn(0f, SHADOW_LIFT_MAX)
+        return ((fromBp + fromSc) / 2f).coerceIn(SHADOW_LIFT_MIN, SHADOW_LIFT_MAX)
     }
 
     /**
@@ -1043,7 +1044,7 @@ class MainActivity : AppCompatActivity() {
                 formatValue = { "%.2f".format(it) },
                 value = prefs.getFloat("exposure_comp", 0f)))
             add(SettingsItem("shadow_lift", SettingsViewType.SLIDER, "暗部提亮",
-                sliderMax = SHADOW_LIFT_MAX, sliderStep = 1f,
+                sliderMin = SHADOW_LIFT_MIN, sliderMax = SHADOW_LIFT_MAX, sliderStep = 1f,
                 formatValue = { it.toInt().toString() },
                 value = loadShadowLift(prefs)))
             add(SettingsItem("saturation", SettingsViewType.SLIDER, "饱和度",
@@ -1052,12 +1053,12 @@ class MainActivity : AppCompatActivity() {
                 formatValue = { v -> val o = v.toInt(); if (o >= 0) "+$o" else "$o" },
                 value = prefs.getFloat("saturation", 50f)))
             add(SettingsItem("auto_underexpose", SettingsViewType.SWITCH, "欠曝校正",
-                prefsKey = "auto_underexpose", switchDefault = false,
-                boolValue = prefs.getBoolean("auto_underexpose", false)))
+                prefsKey = "auto_underexpose", switchDefault = true,
+                boolValue = prefs.getBoolean("auto_underexpose", true)))
             add(SettingsItem("auto_underexpose_strength", SettingsViewType.SLIDER, "欠曝校正强度",
                 sliderMax = 100f, sliderStep = 1f,
                 formatValue = { "${it.toInt()}%" },
-                value = prefs.getFloat("auto_underexpose_strength", 55f)))
+                value = prefs.getFloat("auto_underexpose_strength", 0f)))
             // 色调曲线
             add(SettingsItem("curve", SettingsViewType.CURVE, "色调曲线",
                 curve = ToneCurve.load(prefs)))
@@ -1102,8 +1103,8 @@ class MainActivity : AppCompatActivity() {
             "exposure_comp" to SettingsItem("exposure_comp", SettingsViewType.SLIDER, "", value = 0f),
             "shadow_lift" to SettingsItem("shadow_lift", SettingsViewType.SLIDER, "", value = SHADOW_LIFT_DEFAULT),
             "saturation" to SettingsItem("saturation", SettingsViewType.SLIDER, "", value = 50f),
-            "auto_underexpose" to SettingsItem("auto_underexpose", SettingsViewType.SWITCH, "", boolValue = false),
-            "auto_underexpose_strength" to SettingsItem("auto_underexpose_strength", SettingsViewType.SLIDER, "", value = 55f),
+            "auto_underexpose" to SettingsItem("auto_underexpose", SettingsViewType.SWITCH, "", boolValue = true),
+            "auto_underexpose_strength" to SettingsItem("auto_underexpose_strength", SettingsViewType.SLIDER, "", value = 0f),
             "lut_intensity" to SettingsItem("lut_intensity", SettingsViewType.SLIDER, "", value = 1f),
             "color_temp" to SettingsItem("color_temp", SettingsViewType.SLIDER, "", value = 6500f),
             "color_tint" to SettingsItem("color_tint", SettingsViewType.SLIDER, "", value = 0f),
@@ -1121,8 +1122,8 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putBoolean("save_dng", false)
             .putBoolean("multi_frame", false)
             .putInt("multi_frame_count", 4)
-            .putBoolean("auto_underexpose", false)
-            .putFloat("auto_underexpose_strength", 55f)
+            .putBoolean("auto_underexpose", true)
+            .putFloat("auto_underexpose_strength", 0f)
             .putInt("white_level_offset", 0)
             .putFloat("tone_map_d", 0.59f)
             .putFloat("exposure_comp", 0f)
@@ -1150,8 +1151,8 @@ class MainActivity : AppCompatActivity() {
             pipeline?.blackPoint = 0f
             pipeline?.shadowComp = 50f
             pipeline?.saturation = 1.5f
-            pipeline?.autoUnderexposeEnabled = false
-            pipeline?.autoUnderexposeStrength = 0.55f
+            pipeline?.autoUnderexposeEnabled = true
+            pipeline?.autoUnderexposeStrength = 0f
             pipeline?.lutIntensity = 1f
             pipeline?.setToneCurve(ToneCurve().toNativeArray())
             glSurfaceView.requestRender()

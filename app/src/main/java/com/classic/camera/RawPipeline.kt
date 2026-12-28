@@ -163,12 +163,12 @@ class RawPipeline : GLSurfaceView.Renderer {
     private var shCurveDirty = true
 
     // ---- 自动欠曝校正（小图直方图全局曲线 + 1/8 分辨率局部增益图） ----
-    @Volatile var autoUnderexposeEnabled = false
+    @Volatile var autoUnderexposeEnabled = true
         set(value) {
             field = value
             autoForceMeter = true
         }
-    @Volatile var autoUnderexposeStrength: Float = 0.55f
+    @Volatile var autoUnderexposeStrength: Float = 0f
         set(value) {
             field = value.coerceIn(0f, 1f)
             autoCurveDirty = true
